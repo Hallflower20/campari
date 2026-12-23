@@ -2,6 +2,8 @@
 
     python -m campari.decam.gates --fits <dir> --targets targets.csv [--stars targets_star.csv]
         [--fake-truth <dir>] [--zpstars <dir>] [--shards <dir>] [--out-dir <dir>]
+    python -m campari.decam.gates --compare label=<dir> label=<dir> ... --targets targets.csv --fake-truth <dir>
+        [--plan fakes.parquet] [--shards <dir>] --out-dir <dir>
 
 Only targets of kind "star", "blank" and "fake" are ever read. Fit files are opened by the name of such a target,
 never by listing the directory, so supernova outputs in the same directory are not touched.
@@ -18,6 +20,12 @@ epoch-quality cuts defined without any flux selection achieve on the stars (star
 outlier fraction depends on the error definition (stars_outlier_definitions), robust per-object statistics of the
 zero-flux light curves (zero_flux_object_summary) and fitted epochs whose chi2 shows an artefact in the pixels
 (zero_flux_bad_epochs; a single such anchor epoch offsets a whole light curve, so these fits should be redone).
+
+Host surface brightness is one value per (object, band), the mean of the truth table's per-epoch measurements over
+the epochs outside the fit window (add_object_host_sb). The per-epoch value is measured on the same pixels as the flux
+of that epoch, so binning by it sorts epochs by their own noise; tables binned that way are kept as *_epoch.
+
+--compare evaluates several fits of the same targets on the identical set of epochs (compare_variants).
 
 Every figure of merit is written with its uncertainty (bootstrap over objects) and a verdict:
 
@@ -78,7 +86,12 @@ CCD_SHAPE = (2048, 4096)            # x, y pixels of a DECam CCD
 CHI2_SOURCE, CHI2_MODEL = 0.079, 2.4e-6
 BAD_EPOCH_CHI2 = 10.0               # chi2/pixel of a sky-dominated target that marks an artefact
 STAR_POSITION_TOLERANCE = 0.1       # arcsec between the forced and the Gaia position
-QUALITY_COLUMNS = ("EXPTIME", "SKY_LEVEL", "ASTRMS", "ZP_ERR", "ZP_NSTAR", "ZP_SCATTER", "PLVER", "XC", "YC")
+HOST_APERTURE_PIXELS = np.pi * (1.3 / 0.263) ** 2     # aperture of the truth's host surface brightness
+# DES error scale / zero-flux pull RMS against host surface brightness, read by eye from published figures.
+DES_BROUT_2019 = {20.5: "3.5-4.5", 22.5: "2-3", 24.5: "1.3-1.5", 26.5: "1.1-1.25"}     # arXiv:1811.02378, Fig. 5
+DES_SANCHEZ_2024_I = {21.0: "2.8", 22.0: "1.6", 26.0: "1.0"}                             # arXiv:2406.05046, Fig. 3
+VARIANT_COVERAGE = 0.99             # a variant with fewer of the reference's fits is left out of a comparison
+QUALITY_COLUMNS = ("SKY_SIGMA", "EXPTIME", "SKY_LEVEL", "ASTRMS", "ZP_ERR", "ZP_NSTAR", "ZP_SCATTER", "PLVER", "XC", "YC")
 # An epoch is removed if any condition holds. None of them uses the flux of the target except through CHI2_RATIO,
 # which compares the goodness of fit with what that flux predicts.
 RECOMMENDED_CUT = (("ZP_SCATTER", ">", 0.04), ("ZP_ERR", ">", 0.005), ("FWHM", ">", 10.45), ("CHI2_RATIO", ">", 3.0))
@@ -235,7 +248,8 @@ def read_epoch_quality(directory, names):
         ccd = [ledger.get(d.decode(), {}) for d in epochs["detpos"]]
         parts.append(pd.DataFrame({
             "name": np.char.decode(epochs["name"]), "EXPNUM": epochs["expnum"].astype(int),
-            "CCDNUM": epochs["ccdnum"].astype(int), "EXPTIME": epochs["exptime"].astype(float),
+            "CCDNUM": epochs["ccdnum"].astype(int), "SKY_SIGMA": epochs["sky_sigma"].astype(float),
+            "EXPTIME": epochs["exptime"].astype(float),
             "SKY_LEVEL": epochs["sky_level"].astype(float), "ASTRMS": epochs["astrms"].astype(float),
             "ZP_ERR": epochs["zp_err"].astype(float), "ZP_NSTAR": epochs["zp_nstar"].astype(float),
             "ZP_SCATTER": [float(c.get("zp_scatter", np.nan)) for c in ccd],
@@ -281,6 +295,59 @@ def add_quality(records, quality=None):
     x, y = out["XC"].to_numpy(float), out["YC"].to_numpy(float)
     out["EDGE_PX"] = np.minimum.reduce([x, CCD_SHAPE[0] - 1 - x, y, CCD_SHAPE[1] - 1 - y])
     out["POS_OFFSET"] = position_offset(out)
+    return out
+
+
+def add_object_host_sb(records):
+    """One host surface brightness per (object, band), from epochs that do not enter the flux being binned.
+
+    The value is the inverse-variance mean of the per-epoch host_sb_fluxcal over the epochs outside the fit window
+    (no supernova flux is fitted there, and they are never binned). An object without such epochs gets, for each epoch,
+    the mean of its other epochs. Epoch noise is the aperture noise expected from SKY_SIGMA and ZP (from the shards),
+    or equal weights without them; values more than 10 times that noise from the median are artefacts and left out.
+
+    Adds host_sb_obj_fluxcal (FLUXCAL per arcsec^2), host_sb_obj_err (from the weighted scatter of the epochs used),
+    host_sb_obj_mag (inf for a measurement that is zero or negative, NaN without a measurement) and host_sb_obj_n.
+    """
+    out = records.copy()
+    value = out["host_sb_fluxcal"].to_numpy(float)
+    key = [out["name"].to_numpy(), out["band"].to_numpy()]
+    codes = pd.Series(np.arange(len(out))).groupby(key, sort=False).ngroup().to_numpy()
+    n_groups = codes.max() + 1 if len(codes) else 0
+
+    noise = np.full(len(out), np.nan)
+    if "SKY_SIGMA" in out:
+        scale = 10 ** (-0.4 * (out["ZP"].to_numpy(float) - FLUXCAL_ZP))
+        noise = (out["SKY_SIGMA"].to_numpy(float) * scale * np.sqrt(HOST_APERTURE_PIXELS)
+                 / (HOST_APERTURE_PIXELS * 0.263 ** 2))
+    median = pd.Series(value).groupby(codes).transform("median").to_numpy()
+    mad = MADN * pd.Series(np.abs(value - median)).groupby(codes).transform("median").to_numpy()
+    known = np.isfinite(noise) & (noise > 0)
+    with np.errstate(invalid="ignore"):
+        good = np.isfinite(value) & (np.abs(value - median) <= 10 * np.where(known, noise, np.maximum(mad, 1e-9)))
+        weight = np.where(good, np.where(known, 1 / np.where(known, noise, 1.0) ** 2, 1.0), 0.0)
+    x = np.where(good, value, 0.0)
+
+    def total(w):
+        return np.bincount(codes, w, n_groups)[codes]
+
+    dark = weight * ~out["IN_WINDOW"].to_numpy(bool)
+    has_dark = total(dark) > 0
+    w = np.where(has_dark, dark, weight)
+    own = np.where(has_dark, 0.0, weight)          # leave the epoch itself out of the fallback
+    with np.errstate(invalid="ignore", divide="ignore"):
+        norm = total(w) - own
+        norm = np.where(norm > 1e-12 * total(w), norm, np.nan)
+        mean = (total(w * x) - own * x) / norm
+        spread = total(w ** 2 * x ** 2) - 2 * mean * total(w ** 2 * x) + mean ** 2 * total(w ** 2)
+        spread = spread - (own * (x - mean)) ** 2
+        count = total((w > 0).astype(float)) - (own > 0)
+        error = np.sqrt(np.clip(spread, 0, None) * count / np.maximum(count - 1, 1)) / norm
+        mag = np.where(mean > 0, FLUXCAL_ZP - 2.5 * np.log10(np.where(mean > 0, mean, 1.0)),
+                       np.where(np.isfinite(mean), np.inf, np.nan))
+    out["host_sb_obj_fluxcal"], out["host_sb_obj_mag"] = mean, mag
+    out["host_sb_obj_err"] = np.where(count > 1, error, np.nan)
+    out["host_sb_obj_n"] = count
     return out
 
 
@@ -381,7 +448,7 @@ def load(fits_dir, targets, stars=None, fake_truth=None, zpstars=None, bands=BAN
     zp = read_zpstars(zpstars) if zpstars is not None else None
     records, notes = assemble(records, table, truth, zp)
     quality = read_epoch_quality(shards, set(records["name"])) if shards is not None else None
-    records = add_quality(records, quality)
+    records = add_object_host_sb(add_quality(records, quality))
     if truth is not None:
         counts = truth["status"].value_counts().to_dict()
         notes.append(f"truth status counts (all rows of the listed fakes): {counts}")
@@ -923,6 +990,12 @@ def _host_sb(records):
         return np.where(np.isnan(mag) & (flux <= 0), np.inf, mag)
 
 
+def _in_sb_bin(sb, low, high):
+    """The faintest bin includes a host of zero or negative measured brightness (inf)."""
+    with np.errstate(invalid="ignore"):
+        return (sb >= low) & ((sb < high) | (high == np.inf))
+
+
 def _sb_bins():
     edges = [-np.inf, *SB_EDGES, np.inf]
     labels = [f"<{SB_EDGES[0]:.0f}", *(f"{lo:.0f}-{hi:.0f}" for lo, hi in zip(SB_EDGES[:-1], SB_EDGES[1:])),
@@ -932,18 +1005,21 @@ def _sb_bins():
 
 
 def zero_flux_records(records):
+    if "host_sb_obj_mag" not in records:
+        records = add_object_host_sb(records)
     blank = records["kind"] == "blank"
     fake = (records["kind"] == "fake") & (records["truth_status"] == "zero_flux")
     out = records[(blank | fake) & usable(records)].copy()
     out["z"] = out["FLUXCAL"] / out["FLUXCALERR"]
-    out["sb"] = _host_sb(out) if len(out) else []
+    out["sb"] = out["host_sb_obj_mag"].to_numpy(float)
+    out["sb_epoch"] = _host_sb(out) if len(out) else []
     return out
 
 
 def gate_zero_flux(records, covariances=None, n_boot=200, seed=0):
     """Gate 2. Returns dict of tables: pull, host, object, epochs, and the gate lines."""
     sel = zero_flux_records(records)
-    lines, rows, host_rows = [], [], []
+    lines, rows, host_rows, epoch_rows = [], [], [], []
     faint = (sel["kind"] == "blank") | (sel["sb"] >= FAINT_HOST)
     subsets = {"all": np.ones(len(sel), bool), "faint": faint.to_numpy(bool),
                "blank": (sel["kind"] == "blank").to_numpy(), "fake": (sel["kind"] == "fake").to_numpy()}
@@ -964,11 +1040,11 @@ def gate_zero_flux(records, covariances=None, n_boot=200, seed=0):
                                    s["n_objects"]))
         fakes = sel[in_band & subsets["fake"]]
         for label, centre, lo, hi in _sb_bins():
-            # The faintest bin includes a host of zero or negative measured brightness (inf).
-            part = fakes[(fakes["sb"] >= lo) & ((fakes["sb"] < hi) | (hi == np.inf))]
-            if len(part):
-                host_rows.append({"band": band, "bin": label, "sb_mag": centre,
-                                  **pull_summary(part["z"], part["name"], n_boot, seed)})
+            for column, target_rows in (("sb", host_rows), ("sb_epoch", epoch_rows)):
+                part = fakes[_in_sb_bin(fakes[column], lo, hi)]
+                if len(part):
+                    target_rows.append({"band": band, "bin": label, "sb_mag": centre,
+                                        **pull_summary(part["z"], part["name"], n_boot, seed)})
 
     objects = object_statistics(sel.assign(true_flux=0.0), covariances or {}, "true_flux", fractional=False)
     if len(objects):
@@ -994,7 +1070,8 @@ def gate_zero_flux(records, covariances=None, n_boot=200, seed=0):
         lines.append(gate_line("zero_flux", f"all blank and fake epochs with chi2/pixel > {BAD_EPOCH_CHI2:g}, in "
                                f"{fits} light curves", len(bad), np.sqrt(len(bad)), np.nan, "info", len(bad),
                                bad["name"].nunique()))
-    return {"pull": pd.DataFrame(rows), "host": pd.DataFrame(host_rows), "object": objects, "epochs": sel,
+    return {"pull": pd.DataFrame(rows), "host": pd.DataFrame(host_rows), "host_epoch": pd.DataFrame(epoch_rows),
+            "object": objects, "epochs": sel,
             "object_summary": robust, "bad_epochs": bad, "lines": lines}
 
 
@@ -1060,6 +1137,8 @@ def object_statistics(records, covariances, truth_column, fractional=True):
 def fake_records(records, truth):
     """Usable epochs of fakes with light, with truth 'fluxcal' or 'fluxcal_cat' as t, and the true magnitude."""
     column = {"fluxcal": "true_flux", "fluxcal_cat": "true_flux_cat"}[truth]
+    if "host_sb_obj_mag" not in records:
+        records = add_object_host_sb(records)
     sel = records[(records["kind"] == "fake") & records["truth_status"].isin(["injected", "masked"])
                   & usable(records)].copy()
     sel["t"] = sel[column].astype(float)
@@ -1069,7 +1148,8 @@ def fake_records(records, truth):
     sel["true_mag"] = FLUXCAL_ZP - 2.5 * np.log10(sel["t"].astype(float))
     sel["z"] = (sel["FLUXCAL"] - sel["t"]) / sel["FLUXCALERR"]
     sel["z_fit"] = (sel["FLUXCAL"] - sel["t"]) / sel["FLUXERR_FIT"]
-    sel["sb"] = _host_sb(sel) if len(sel) else []
+    sel["sb"] = sel["host_sb_obj_mag"].to_numpy(float)
+    sel["sb_epoch"] = _host_sb(sel) if len(sel) else []
     return sel
 
 
@@ -1093,7 +1173,10 @@ def weighted_bias(part, n_boot=200, seed=0):
 def gate_fakes(records, covariances=None, n_boot=200, seed=0):
     """Gate 3. Returns dict of tables: bias_mag, bias_host, pull_host, object, object_summary, and gate lines."""
     covariances = covariances or {}
+    if "host_sb_obj_mag" not in records:
+        records = add_object_host_sb(records)
     lines, mag_rows, host_rows, pull_rows, object_parts, summary_rows = [], [], [], [], [], []
+    host_epoch_rows, pull_epoch_rows = [], []
     present = set(records.loc[records["kind"] == "fake", "band"])
     fake_bands = [*(b for b in BANDS if b in present), "all"]
     for truth in ("fluxcal", "fluxcal_cat"):
@@ -1122,14 +1205,17 @@ def gate_fakes(records, covariances=None, n_boot=200, seed=0):
                         mag_rows.append({**keys, "band": band, "bin": f"{lo:.0f}-{hi:.0f}", "mag": 0.5 * (lo + hi),
                                          **weighted_bias(b, n_boot, seed)})
                 for label, centre, lo, hi in _sb_bins():
-                    b = part[(part["sb"] >= lo) & ((part["sb"] < hi) | (hi == np.inf))]
-                    if not len(b):
-                        continue
-                    host_rows.append({**keys, "band": band, "bin": label, "sb_mag": centre,
-                                      **weighted_bias(b, n_boot, seed)})
-                    for errors, column in (("total", "z"), ("fit only", "z_fit")):
-                        pull_rows.append({**keys, "band": band, "bin": label, "sb_mag": centre, "errors": errors,
-                                          **pull_summary(b[column], b["name"], n_boot, seed)})
+                    for sb, bias_rows, width_rows in (("sb", host_rows, pull_rows),
+                                                      ("sb_epoch", host_epoch_rows, pull_epoch_rows)):
+                        b = part[_in_sb_bin(part[sb], lo, hi)]
+                        if not len(b):
+                            continue
+                        bias_rows.append({**keys, "band": band, "bin": label, "sb_mag": centre,
+                                          **weighted_bias(b, n_boot, seed)})
+                        for errors, column in (("total", "z"), ("fit only", "z_fit")):
+                            width_rows.append({**keys, "band": band, "bin": label, "sb_mag": centre,
+                                               "errors": errors,
+                                               **pull_summary(b[column], b["name"], n_boot, seed)})
 
                 # Per light curve, with the covariance. Outlier epochs stay in: the statistic is per object.
                 if band != "all" and len(in_gate):
@@ -1172,7 +1258,8 @@ def gate_fakes(records, covariances=None, n_boot=200, seed=0):
                     lines.append(gate_line("fakes", f"all fraction of 5-sigma epochs, {inject} fakes", np.nan,
                                            np.nan, TARGET_OUTLIERS, "insufficient data"))
     return {"bias_mag": pd.DataFrame(mag_rows), "bias_host": pd.DataFrame(host_rows),
-            "pull_host": pd.DataFrame(pull_rows),
+            "pull_host": pd.DataFrame(pull_rows), "bias_host_epoch": pd.DataFrame(host_epoch_rows),
+            "pull_host_epoch": pd.DataFrame(pull_epoch_rows),
             "object": pd.concat(object_parts) if object_parts else pd.DataFrame(),
             "object_summary": pd.DataFrame(summary_rows), "lines": lines}
 
@@ -1196,6 +1283,373 @@ def _object_summary(objects, n_boot, seed):
             "pull_rms": float(rms(every)), "pull_rms_err": bootstrap(objects["name"], rms, n_boot, seed),
             "n_outlier_objects": int((~keep).sum()), "n": int(objects["n"].sum()),
             "n_objects": int(objects["name"].nunique()), "n_diagonal_only": int((~objects["full_covariance"]).sum())}
+
+
+# ----------------------------------------------------------------------------------------------------
+# Fakes and blanks: epoch cuts, the error budget on bright hosts, DES context
+# ----------------------------------------------------------------------------------------------------
+def control_epochs(records):
+    """Usable in-window epochs of blanks and fakes, with the true flux t (0 without light) and object-level SB."""
+    if "host_sb_obj_mag" not in records:
+        records = add_object_host_sb(records)
+    blank = records["kind"] == "blank"
+    fake = (records["kind"] == "fake") & records["truth_status"].isin(["injected", "masked", "zero_flux"])
+    sel = records[(blank | fake) & usable(records)].copy()
+    sel["t"] = np.where(sel["kind"] == "blank", 0.0, sel["true_flux"].to_numpy(float))
+    sel["set"] = np.where(sel["kind"] == "blank", "blank", sel["inject"].astype(str))
+    sel["z"] = (sel["FLUXCAL"] - sel["t"]) / sel["FLUXCALERR"]
+    sel["z_fit"] = (sel["FLUXCAL"] - sel["t"]) / sel["FLUXERR_FIT"]
+    group = sel["name"].astype(str) + "|" + sel["band"].astype(str)
+    sel["sigma"] = np.sqrt(error_at_flux(sel, sel["t"], group)) if len(sel) else []
+    sel["sb"] = sel["host_sb_obj_mag"].to_numpy(float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sel["true_mag"] = FLUXCAL_ZP - 2.5 * np.log10(sel["t"].where(sel["t"] > 0).astype(float))
+    return sel
+
+
+def _sb_subsets(sel):
+    """(label, centre, mask) for all epochs and for every surface-brightness bin of the fakes."""
+    yield "all", np.nan, np.ones(len(sel), bool)
+    for label, centre, low, high in _sb_bins():
+        yield label, centre, _in_sb_bin(sel["sb"].to_numpy(float), low, high)
+
+
+def _epoch_numbers(part, n_boot, seed):
+    """Bias, pull widths, zero-flux pulls and outlier fraction of a set of test epochs."""
+    lit = part[(part["t"] > 0) & (part["true_mag"] >= GATE_MAG[0]) & (part["true_mag"] < GATE_MAG[1])]
+    bias = weighted_bias(lit, n_boot, seed)
+    total = pull_summary(part["z"], part["name"], n_boot, seed)
+    fit = pull_summary(part["z_fit"], part["name"], n_boot, seed)
+    zero = part[part["t"] == 0]
+    dark = pull_summary(zero["z"], zero["name"], n_boot, seed)
+    fraction, error = _fraction(np.abs(part["z"]) >= CLIP, part["name"], n_boot, seed)
+    return {"n": len(part), "n_objects": part["name"].nunique(), "bias_mmag": bias["bias_mmag"],
+            "bias_err_mmag": bias["bias_err_mmag"], "pull_rms": total["rms"], "pull_rms_err": total["rms_err"],
+            "pull_rms_fit": fit["rms"], "pull_rms_fit_err": fit["rms_err"], "n_zero": len(zero),
+            "zero_mean": dark["mean"], "zero_mean_err": dark["mean_err"], "zero_rms": dark["rms"],
+            "zero_rms_err": dark["rms_err"], "outlier_frac": fraction, "outlier_frac_err": error,
+            "n_outliers": int((np.abs(part["z"]) >= CLIP).sum())}
+
+
+FAKE_CUTS = {"none": (), "recommended": RECOMMENDED_CUT, "chi2 ratio > 3": (("CHI2_RATIO", ">", 3.0),)}
+
+
+def fake_quality_cuts(records, cuts=None, n_boot=100, seed=0):
+    """The star-derived epoch cuts applied to fake and blank epochs, per set and host surface brightness."""
+    if "CHI2_RATIO" not in records:
+        records = add_quality(records)
+    sel = control_epochs(records)
+    rows = []
+    for label, conditions in (FAKE_CUTS if cuts is None else cuts).items():
+        removed = apply_cut(sel, conditions)
+        for name in ("model", "transplant", "blank"):
+            in_set = (sel["set"] == name).to_numpy()
+            if not in_set.any():
+                continue
+            base = sel[in_set]
+            gone = removed[in_set]
+            for bin_label, centre, use in _sb_subsets(base):
+                if name == "blank" and bin_label != "all":
+                    continue
+                if not (use & ~gone).any():
+                    continue
+                rows.append({"cut": label, "set": name, "bin": bin_label, "sb_mag": centre,
+                             "frac_removed": float(gone[use].mean()),
+                             **_epoch_numbers(base[use & ~gone], n_boot, seed)})
+    return pd.DataFrame(rows)
+
+
+def excess_error(records):
+    """Where the scatter of fake pulls in excess of 1 sits, per host surface brightness. Epochs with |z| < CLIP.
+
+    var_*        mean of the reported error terms and observed mean square residual, in units of the fit variance
+    rms_within   pull RMS about each light curve's own mean pull: errors independent from epoch to epoch
+    rms_common   RMS of the light curves' mean pulls, their white-noise share removed: errors common to a light curve,
+                 such as that of the static scene (host photon noise entering through other epochs)
+    extra_frac   error to add in quadrature for a pull RMS of 1, divided by the median host flux in one square
+                 arcsec (hosts brighter than FAINT_HOST - 1 only)
+    """
+    sel = control_epochs(records)
+    sel = sel[(sel["kind"] == "fake") & (np.abs(sel["z"]) < CLIP)]
+    rows = []
+    for name in ("model", "transplant"):
+        base = sel[sel["set"] == name]
+        for label, centre, use in _sb_subsets(base):
+            part = base[use]
+            if len(part) < 2:
+                continue
+            fit2 = part["FLUXERR_FIT"].to_numpy(float) ** 2
+            residual = (part["FLUXCAL"] - part["t"]).to_numpy(float)
+            total2 = part["FLUXCALERR"].to_numpy(float) ** 2
+            z = part["z"].to_numpy(float)
+            codes = pd.factorize(part["name"].astype(str) + "|" + part["band"].astype(str))[0]
+            count = np.bincount(codes)
+            mean = np.bincount(codes, z) / count
+            freedom = (count - 1).sum()
+            within = np.sum((z - mean[codes]) ** 2) / freedom if freedom else np.nan
+            several = count[codes] > 1
+            common = (np.mean(mean[codes][several] ** 2 - within / count[codes][several]) if several.any()
+                      else np.nan)
+            host = part["host_sb_obj_fluxcal"].to_numpy(float)
+            rms_total = float(np.sqrt(np.mean(z ** 2)))
+            positive = host[host > 0]
+            bright = label != "all" and centre < FAINT_HOST - 1 and len(positive)
+            missing = np.sqrt(max(rms_total ** 2 - 1, 0.0)) * np.sqrt(np.median(total2))
+            rows.append({"set": name, "bin": label, "sb_mag": centre, "n": len(part),
+                         "rms_total": rms_total,
+                         "rms_fit": float(np.sqrt(np.mean(residual ** 2 / fit2))),
+                         "var_fit": 1.0, "var_src": float(np.mean(part["FLUXERR_SRC"] ** 2 / fit2)),
+                         "var_host": float(np.mean(part["FLUXERR_HOST"] ** 2 / fit2)),
+                         "var_observed": float(np.mean(residual ** 2 / fit2)),
+                         "rms_within": float(np.sqrt(within)) if within >= 0 else np.nan,
+                         "rms_common": float(np.sqrt(max(common, 0.0))) if np.isfinite(common) else np.nan,
+                         "extra_frac": float(missing / np.median(positive)) if bright else np.nan})
+    return pd.DataFrame(rows)
+
+
+def des_context(records, n_boot=100, seed=0):
+    """Our pull RMS of fake epochs within 0.5 mag of each DES surface-brightness point, beside the DES values."""
+    sel = control_epochs(records)
+    sel = sel[sel["kind"] == "fake"]
+    rows = []
+    for point in sorted(set(DES_BROUT_2019) | set(DES_SANCHEZ_2024_I)):
+        with np.errstate(invalid="ignore"):
+            near = (sel["sb"] >= point - 0.5) & (sel["sb"] < point + 0.5)
+        row = {"sb_mag": point, "des_brout2019_S": DES_BROUT_2019.get(point, ""),
+               "des_sanchez2024_smp_i": DES_SANCHEZ_2024_I.get(point, "")}
+        for label, part in (("all", sel[near]), ("i", sel[near & (sel["band"] == "i")])):
+            s = pull_summary(part["z"], part["name"], n_boot, seed)
+            row |= {f"ours_{label}": s["rms"], f"ours_{label}_err": s["rms_err"], f"n_{label}": s["n"]}
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+# ----------------------------------------------------------------------------------------------------
+# Comparison of fit variants
+# ----------------------------------------------------------------------------------------------------
+def variant_coverage(directories, targets, reference, bands=BANDS, min_coverage=VARIANT_COVERAGE):
+    """Fraction of the reference's finished blank and fake fits that each directory has finished (or given up on)."""
+    listed = targets[targets["kind"].isin(["blank", "fake"])]
+
+    def states(directory):
+        found = {}
+        for name in listed["name"]:
+            for band in bands:
+                path = pathlib.Path(directory) / f"{name}_{band}.json"
+                if path.exists():
+                    try:
+                        found[(name, band)] = json.loads(path.read_text()).get("status", "failed")
+                    except json.JSONDecodeError:
+                        pass
+        return found
+
+    done = {key for key, state in states(directories[reference]).items() if state == "done"}
+    rows = []
+    for label, directory in directories.items():
+        state = states(directory)
+        fraction = len(done & set(state)) / len(done) if done else np.nan
+        rows.append({"variant": label, "directory": str(directory),
+                     "fits_done": sum(v == "done" for v in state.values()), "coverage": fraction,
+                     "complete": bool(fraction >= VARIANT_COVERAGE), "used": bool(fraction >= min_coverage)})
+    return pd.DataFrame(rows)
+
+
+EPOCH_KEY = ["name", "band", "EXPNUM", "CCDNUM"]
+
+
+def common_epochs(variants):
+    """The epochs of each variant's control_epochs that are present and usable in all of them, in one order."""
+    keys = None
+    for table in variants.values():
+        index = pd.MultiIndex.from_frame(table[EPOCH_KEY])
+        keys = index if keys is None else keys.intersection(index)
+    return {label: table.set_index(EPOCH_KEY, drop=False).loc[keys].reset_index(drop=True)
+            for label, table in variants.items()}
+
+
+def compare_variants(records, covariances, reference, plan=None, n_boot=100, seed=0):
+    """Compare fits of the same targets on identical epochs.
+
+    records : {label: per-epoch records of one fit directory, joined with the truth}
+    covariances : {label: {(name, band): covariance}}
+    reference : label that error ratios and paired differences refer to
+    plan : fake plan with columns name, position and offset_arcsec, for the gradient set
+
+    The host surface brightness of every variant is the reference's, so that all bins hold the same epochs.
+    Returns {table name: DataFrame}.
+    """
+    reference_records = records[reference]
+    if "host_sb_obj_mag" not in reference_records:
+        reference_records = add_object_host_sb(reference_records)
+    host = reference_records[["name", "band", "host_sb_obj_mag", "host_sb_obj_fluxcal"]].drop_duplicates(
+        ["name", "band"])
+    tables = {}
+    for label, table in records.items():
+        table = table.drop(columns=[c for c in host.columns[2:] if c in table]).merge(host, on=["name", "band"],
+                                                                                     how="left")
+        tables[label] = control_epochs(table)
+    tables = common_epochs(tables)
+    base = tables[reference]
+
+    gradient = {}
+    if plan is not None:
+        chosen = plan[plan["position"] == "gradient"]
+        gradient = dict(zip(chosen["name"].astype(str), chosen["offset_arcsec"].astype(float)))
+
+    out = {name: [] for name in ("numbers", "bias_mag", "bias_host", "pull_host", "objects", "error_ratio", "paired",
+                                 "gradient")}
+    for label, sel in tables.items():
+        covs = covariances.get(label, {})
+        for name in ("model", "transplant", "blank"):
+            in_set = (sel["set"] == name).to_numpy()
+            if not in_set.any():
+                continue
+            part = sel[in_set]
+            keys = {"variant": label, "set": name}
+            for bin_label, centre, use in _sb_subsets(part):
+                if name == "blank" and bin_label != "all":
+                    continue
+                if not use.any():
+                    continue
+                b = part[use]
+                row = {**keys, "bin": bin_label, "sb_mag": centre}
+                out["numbers"].append({**row, **_epoch_numbers(b, n_boot, seed)})
+                if name != "blank":
+                    lit = b[b["t"] > 0]
+                    out["bias_host"].append({**row, **weighted_bias(
+                        lit[(lit["true_mag"] >= GATE_MAG[0]) & (lit["true_mag"] < GATE_MAG[1])], n_boot, seed)})
+                    for errors, column in (("total", "z"), ("fit only", "z_fit")):
+                        out["pull_host"].append({**row, "errors": errors,
+                                                 **pull_summary(b[column], b["name"], n_boot, seed)})
+                ref = base[in_set][use]
+                ratio = b["FLUXCALERR"].to_numpy(float) / ref["FLUXCALERR"].to_numpy(float)
+                ratio_fit = b["FLUXERR_FIT"].to_numpy(float) / ref["FLUXERR_FIT"].to_numpy(float)
+                out["error_ratio"].append({**row, "n": len(b), "error_ratio": float(np.median(ratio)),
+                                           "fit_error_ratio": float(np.median(ratio_fit))})
+                if label != reference:
+                    d = ((b["FLUXCAL"].to_numpy(float) - ref["FLUXCAL"].to_numpy(float))
+                         / ref["FLUXCALERR"].to_numpy(float))
+                    s = pull_summary(d, b["name"], n_boot, seed)
+                    out["paired"].append({**row, "n": s["n"], "mean": s["mean"], "mean_err": s["mean_err"],
+                                          "rms": s["rms"], "rms_err": s["rms_err"], "n_outliers": s["n_outliers"]})
+            if name != "blank":
+                for lo, hi in zip(FAKE_MAG_EDGES[:-1], FAKE_MAG_EDGES[1:]):
+                    b = part[(part["true_mag"] >= lo) & (part["true_mag"] < hi)]
+                    if len(b):
+                        out["bias_mag"].append({**keys, "bin": f"{lo:.0f}-{hi:.0f}", "mag": 0.5 * (lo + hi),
+                                                **weighted_bias(b, n_boot, seed)})
+            # Covariance-weighted pulls per light curve: mean flux without light, and fractional bias with light.
+            for quantity, epochs, truth, fractional in (("zero-flux mean", part[part["t"] == 0], "t", False),
+                                                        ("lit bias", part[part["t"] > 0], "t", True)):
+                objects = object_statistics(epochs, covs, truth, fractional=fractional)
+                if len(objects):
+                    summary = object_summary(objects, n_boot, seed).set_index("band").loc["all"]
+                    out["objects"].append({**keys, "quantity": quantity, **summary.drop("clipped").to_dict()})
+
+        offset = sel["name"].map(gradient)
+        for inject in ("model", "transplant", "both"):
+            for value in sorted(set(gradient.values())):
+                use = (offset == value) & (sel["kind"] == "fake") & ((sel["set"] == inject) | (inject == "both"))
+                if use.any():
+                    numbers = _epoch_numbers(sel[use], n_boot, seed)
+                    out["gradient"].append({"variant": label, "set": inject, "offset_arcsec": value, **numbers})
+    result = {name: pd.DataFrame(rows) for name, rows in out.items()}
+    result["common"] = pd.DataFrame([{"n_epochs": len(base), "n_light_curves": len(base[["name", "band"]]
+                                     .drop_duplicates()), "n_objects": base["name"].nunique()}])
+    return result
+
+
+def _variant_figure(table, x, y, yerr, nominal, xlabel, ylabel, path, made, panel="set"):
+    panels = list(dict.fromkeys(table[panel]))
+    variants = list(dict.fromkeys(table["variant"]))
+    fig, axes = _grid(1, len(panels), 4.2, 3.2)
+    for k, value in enumerate(panels):
+        for j, variant in enumerate(variants):
+            part = table[(table[panel] == value) & (table["variant"] == variant)]
+            shift = 0.06 * (j - (len(variants) - 1) / 2)
+            axes[0, k].errorbar(part[x] + shift, part[y], yerr=part[yerr], fmt="o", ms=3, capsize=2, color=f"C{j}",
+                                label=str(variant))
+        axes[0, k].axhline(nominal, color="black", lw=0.6)
+        numbers = table[(table[panel] == value) & (table["variant"] == variants[0])]
+        _panel(axes[0, k], str(value), f"N epochs = {numbers['n'].sum()}", xlabel, ylabel)
+        axes[0, k].legend(fontsize=7, loc="upper right", title="variant", title_fontsize=7)
+    _save(fig, path, made)
+
+
+def write_comparison(result, coverage, out_dir, notes=(), figures=True):
+    """Tables (parquet and CSV), a short text file and figures of compare_variants."""
+    out_dir = pathlib.Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tables = {"coverage": coverage, **result}
+    for name, table in tables.items():
+        if len(table.columns):
+            table.to_parquet(out_dir / f"variants_{name}.parquet", index=False)
+            table.to_csv(out_dir / f"variants_{name}.csv", index=False)
+    lines = ["Fit variants on identical epochs", ""] + [f"note: {n}" for n in notes]
+    for name, table in tables.items():
+        if name in ("coverage", "common", "objects"):
+            lines += [f"\n{name}", table.drop(columns="directory", errors="ignore").to_string(index=False)]
+        elif name in ("numbers", "paired") and len(table):
+            lines += [f"\n{name} (all epochs of each set)", table[table["bin"] == "all"].to_string(index=False)]
+    (out_dir / "variants_summary.txt").write_text("\n".join(lines) + "\n")
+    if not figures or not len(result["pull_host"]):
+        return
+    made = []
+    with matplotlib.rc_context():
+        matplotlib.rcdefaults()
+        label = "host surface brightness (mag/arcsec$^2$)"
+        for errors, name in (("total", "total"), ("fit only", "fit")):
+            part = result["pull_host"]
+            part = part[(part["errors"] == errors) & (part["bin"] != "all")]
+            _variant_figure(part, "sb_mag", "rms", "rms_err", 1.0, label, f"pull RMS, {errors} error",
+                            out_dir / f"variants_pull_host_{name}.png", made)
+        part = result["bias_host"]
+        _variant_figure(part[part["bin"] != "all"], "sb_mag", "bias_mmag", "bias_err_mmag", 0.0, label,
+                        "flux bias (mmag)", out_dir / "variants_bias_host.png", made)
+        if len(result["gradient"]):
+            part = result["gradient"][result["gradient"]["set"] != "both"]
+            for y, err, nominal, text, name in (("pull_rms", "pull_rms_err", 1.0, "pull RMS", "pull"),
+                                                ("bias_mmag", "bias_err_mmag", 0.0, "flux bias (mmag)", "bias")):
+                _variant_figure(part, "offset_arcsec", y, err, nominal, "offset from galaxy centre (arcsec)", text,
+                                out_dir / f"variants_gradient_{name}.png", made)
+
+
+def run_comparison(directories, targets, fake_truth, out_dir, plan=None, shards=None, reference=None, bands=BANDS,
+                   n_boot=100, seed=0, figures=True, min_coverage=VARIANT_COVERAGE):
+    """Load several fit directories, compare the complete ones on their common epochs and write the results.
+
+    directories : {label: fit directory}; the first is the reference unless one is named
+    min_coverage : below VARIANT_COVERAGE this admits an unfinished directory, and every variant is then compared on the
+        smaller set it shares with it, which need not be representative
+    """
+    reference = next(iter(directories)) if reference is None else reference
+    table = read_targets(targets)
+    table = table[table["kind"].isin(["blank", "fake"])].reset_index(drop=True)
+    coverage = variant_coverage(directories, table, reference, bands, min_coverage)
+    used = {r["variant"]: directories[r["variant"]] for r in coverage.to_dict("records") if r["used"]}
+    truth = read_truth(fake_truth, set(table.loc[table["kind"] == "fake", "name"]))
+    loaded = {label: read_fits(directory, table, bands) for label, directory in used.items()}
+    quality = None
+    if shards is not None:
+        quality = read_epoch_quality(shards, set().union(*(set(v[0]["name"]) for v in loaded.values())))
+    records, covariances, notes = {}, {}, []
+    for label, (fits, _, covs) in loaded.items():
+        joined, said = assemble(fits, table, truth)
+        records[label], covariances[label] = add_quality(joined, quality), covs
+        notes += [f"{label}: {n}" for n in said]
+    records[reference] = add_object_host_sb(records[reference])
+    plan_table = None
+    if plan is not None:
+        plan_table = pd.read_parquet(plan, columns=["name", "position", "offset_arcsec"])
+    result = compare_variants(records, covariances, reference, plan_table, n_boot, seed)
+    left_out = [r["variant"] for r in coverage.to_dict("records") if not r["used"]]
+    partial = [r["variant"] for r in coverage.to_dict("records") if r["used"] and not r["complete"]]
+    if partial:
+        notes.append(f"PARTIAL: {', '.join(partial)} unfinished; all numbers are on the smaller common set")
+    if left_out:
+        notes.append(f"left out as incomplete: {', '.join(left_out)}")
+    write_comparison(result, coverage, out_dir, notes, figures)
+    return result, coverage
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -1406,9 +1860,17 @@ def run_gates(data, n_boot=200, seed=0, cuts=True):
     stars["outlier_definitions"] = outlier_definitions(records, stars["epochs"], stars["floor"], min(n_boot, 100), seed)
     if cuts:
         stars["quality_cuts"] = quality_cuts(records, n_boot=min(n_boot, 100), seed=seed)
+    if "host_sb_obj_mag" not in records:
+        records = add_object_host_sb(records)
+    fakes = gate_fakes(records, data.covariances, n_boot, seed)
+    if (records["kind"] == "fake").any():
+        fakes["excess_error"] = excess_error(records)
+        fakes["des_context"] = des_context(records, min(n_boot, 100), seed)
+        if cuts:
+            fakes["quality_cuts"] = fake_quality_cuts(records, n_boot=min(n_boot, 100), seed=seed)
     return {"stars": stars,
             "zero_flux": gate_zero_flux(records, data.covariances, n_boot, seed),
-            "fakes": gate_fakes(records, data.covariances, n_boot, seed),
+            "fakes": fakes,
             "completeness": gate_completeness(data.status, records)}
 
 
@@ -1462,7 +1924,12 @@ def write_results(data, results, out_dir, figures=True):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m campari.decam.gates", description="Validation gates of SMP fits.")
-    parser.add_argument("--fits", required=True, help="directory written by campari.decam.fit_batch")
+    parser.add_argument("--fits", help="directory written by campari.decam.fit_batch")
+    parser.add_argument("--compare", nargs="+", metavar="LABEL=DIR", help="compare fit directories instead")
+    parser.add_argument("--reference", help="label the comparison refers to; default the first")
+    parser.add_argument("--plan", help="fakes.parquet of the plan, for the gradient set")
+    parser.add_argument("--min-coverage", type=float, default=VARIANT_COVERAGE,
+                        help="smallest finished fraction of a compared directory")
     parser.add_argument("--targets", required=True, nargs="+", help="csv files with columns name and kind")
     parser.add_argument("--stars", help="star list with catalogue magnitudes")
     parser.add_argument("--fake-truth", help="directory holding faketruth_<expnum>.parquet")
@@ -1476,6 +1943,17 @@ def main(argv=None):
     parser.add_argument("--no-figures", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.compare:
+        if not (args.out_dir and args.fake_truth):
+            parser.error("--compare needs --out-dir and --fake-truth")
+        directories = dict(item.split("=", 1) for item in args.compare)
+        _, coverage = run_comparison(directories, args.targets, args.fake_truth, args.out_dir, args.plan, args.shards,
+                                     args.reference, tuple(args.bands), min(args.n_boot, 100), args.seed,
+                                     figures=not args.no_figures, min_coverage=args.min_coverage)
+        print((pathlib.Path(args.out_dir) / "variants_summary.txt").read_text())
+        return 0 if coverage["used"].any() else 1
+    if not args.fits:
+        parser.error("--fits or --compare is required")
     data = load(args.fits, args.targets, args.stars, args.fake_truth, args.zpstars, tuple(args.bands), args.shards)
     if not len(data.records):
         print(f"no fitted stars, blanks or fakes in {args.fits}")

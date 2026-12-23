@@ -408,3 +408,118 @@ def test_chi2_ratio_allows_for_the_flux():
     assert out["CHI2_RATIO"].iloc[0] == pytest.approx(1.0)
     assert out["CHI2_RATIO"].iloc[1] == pytest.approx(10.0, rel=1e-3)
     assert list(gates.apply_cut(out, gates.RECOMMENDED_CUT)) == [False, True]
+
+
+def test_object_host_sb_removes_the_noise_sorting():
+    """Per-epoch host brightness shares the epoch's noise; binning by it fakes a bias that object values do not."""
+    rng = np.random.default_rng(21)
+    frames, listed, truth = [], [], []
+    for k in range(300):
+        name, sigma = f"F{k}", 10.0
+        noise = rng.normal(0, 1, 30)
+        rows = fit_rows(name, sigma * noise, sigma)
+        rows.loc[:14, ["IN_WINDOW"]] = False
+        rows.loc[:14, "FLUXCAL"] = np.nan
+        level = 3.0 if k % 2 else 0.0                      # FLUXCAL / arcsec^2
+        table = truth_rows(name, rows, np.zeros(30), sb_mag=25.0)
+        table["host_sb_fluxcal"] = level + 1.0 * noise + rng.normal(0, 0.3, 30)
+        table["host_sb_mag"] = 27.5 - 2.5 * np.log10(table["host_sb_fluxcal"].where(table["host_sb_fluxcal"] > 0))
+        frames.append(rows)
+        truth.append(table)
+        listed.append({"name": name, "kind": "fake"})
+    records, _ = assemble(frames, targets(listed), truth)
+    records = gates.add_object_host_sb(records)
+    one = records[records["name"] == "F1"]
+    assert one["host_sb_obj_n"].eq(15).all() and one["host_sb_obj_fluxcal"].nunique() == 1
+    dark = one.loc[~one["IN_WINDOW"], "host_sb_fluxcal"]
+    assert one["host_sb_obj_fluxcal"].iloc[0] == pytest.approx(dark.mean())
+    assert one["host_sb_obj_err"].iloc[0] == pytest.approx(dark.std(ddof=1) / np.sqrt(15))
+
+    result = gates.gate_zero_flux(records, n_boot=50)
+    per_epoch = result["host_epoch"][result["host_epoch"]["band"] == "r"]
+    per_object = result["host"][result["host"]["band"] == "r"]
+    assert np.abs(per_epoch["mean"]).max() > 0.5
+    assert np.all(np.abs(per_object["mean"]) < 4 * per_object["mean_err"])
+
+
+def test_object_host_sb_without_dark_epochs_leaves_the_epoch_out():
+    rows = fit_rows("F", np.zeros(4), 1.0)
+    table = truth_rows("F", rows, np.zeros(4))
+    table["host_sb_fluxcal"] = [1.0, 2.0, 3.0, 6.0]
+    records, _ = assemble([rows], targets([{"name": "F", "kind": "fake"}]), [table])
+    out = gates.add_object_host_sb(records)
+    np.testing.assert_allclose(out["host_sb_obj_fluxcal"], [11 / 3, 10 / 3, 3.0, 2.0])
+
+
+def test_variant_comparison_on_common_epochs(tmp_path):
+    """Variant B: fluxes 1 per cent higher, errors 1.1 times larger, one fit missing."""
+    rng = np.random.default_rng(31)
+    listed, truths, plan = [], [], []
+    for folder in ("a", "b", "partial"):
+        (tmp_path / folder).mkdir()
+    for k in range(120):
+        name = f"FAKE_{k}" if k < 110 else f"BLANK_{k}"
+        true = np.where(np.arange(20) < 10, 0.0, adu(21.0) if k < 110 else 0.0)
+        flux = true + rng.normal(0, 20, 20)
+        rows = fit_rows(name, flux, 20.0)
+        for folder, scale, inflate in (("a", 1.0, 1.0), ("b", 1.01, 1.1), ("partial", 1.0, 1.0)):
+            if (folder == "b" and k == 0) or (folder == "partial" and k > 10):
+                continue
+            out = rows.drop(columns="name").assign(FLUXCAL=flux * scale)
+            for column in ("FLUXCALERR", "FLUXERR_FIT"):
+                out[column] *= inflate
+            out.to_parquet(tmp_path / folder / f"{name}_r.parquet", index=False)
+            (tmp_path / folder / f"{name}_r.json").write_text(json.dumps({"status": "done"}))
+        listed.append({"name": name, "kind": "fake" if k < 110 else "blank"})
+        if k < 110:
+            table = truth_rows(name, rows, true, inject="model" if k % 2 else "transplant")
+            truths.append(table)
+            plan.append({"name": name, "position": "gradient" if k < 40 else "host", "offset_arcsec": float(k % 2)})
+    (tmp_path / "truth").mkdir()
+    for expnum, part in pd.concat(truths).groupby("expnum"):
+        part.to_parquet(tmp_path / "truth" / f"faketruth_{expnum}.parquet", index=False)
+    pd.DataFrame(listed + [{"name": "1234567", "kind": "sn"}]).to_csv(tmp_path / "targets.csv", index=False)
+    (tmp_path / "a" / "1234567_r.parquet").write_text("not to be read")
+    pd.DataFrame(plan).to_parquet(tmp_path / "plan.parquet", index=False)
+
+    out = tmp_path / "out"
+    assert gates.main(["--compare", f"A={tmp_path / 'a'}", f"B={tmp_path / 'b'}", f"C={tmp_path / 'partial'}",
+                       "--targets", str(tmp_path / "targets.csv"), "--fake-truth", str(tmp_path / "truth"), "--plan",
+                       str(tmp_path / "plan.parquet"), "--out-dir", str(out), "--bands", "r", "--n-boot", "50"]) == 0
+    coverage = pd.read_csv(out / "variants_coverage.csv").set_index("variant")
+    assert coverage.loc["B", "complete"] and not coverage.loc["C", "complete"]
+    assert pd.read_csv(out / "variants_common.csv")["n_epochs"].iloc[0] == 119 * 20
+    numbers = pd.read_csv(out / "variants_numbers.csv")
+    everything = numbers[numbers["bin"] == "all"].set_index(["variant", "set"])
+    assert everything.loc[("A", "model"), "n"] == everything.loc[("B", "model"), "n"] == 55 * 20
+    shift = everything.loc[("B", "model"), "bias_mmag"] - everything.loc[("A", "model"), "bias_mmag"]
+    assert shift == pytest.approx(0.01 * gates.MMAG, abs=0.5)
+    ratio = pd.read_csv(out / "variants_error_ratio.csv")
+    np.testing.assert_allclose(ratio.loc[ratio["variant"] == "B", "error_ratio"], 1.1)
+    paired = pd.read_csv(out / "variants_paired.csv")
+    lit = paired[(paired["set"] == "model") & (paired["bin"] == "all")].iloc[0]
+    assert set(paired["variant"]) == {"B"}
+    assert lit["mean"] == pytest.approx(0.5 * 0.01 * adu(21.0) / 20, rel=0.05)
+    gradient = pd.read_csv(out / "variants_gradient.csv")
+    assert set(gradient["offset_arcsec"]) == {0.0, 1.0} and set(gradient["set"]) == {"model", "transplant", "both"}
+    assert (out / "variants_pull_host_total.png").stat().st_size > 0
+
+
+def test_fake_cuts_and_common_error():
+    """An error common to a light curve shows as between-object scatter; an artefact epoch is removed by chi2."""
+    records, _ = make_fakes(bias=0.0, common=1.0)
+    records["FLUXCALERR"] = records["FLUXERR_FIT"] = 30.0          # the reported error misses the common term
+    table = gates.excess_error(records)
+    row = table[(table["set"] == "model") & (table["bin"] == "all")].iloc[0]
+    assert row["rms_within"] == pytest.approx(1.0, abs=0.05) and row["rms_common"] == pytest.approx(1.0, abs=0.2)
+    assert row["rms_total"] == pytest.approx(np.sqrt(2), abs=0.12)
+
+    bad = records.index[::97]
+    records.loc[bad, "FLUXCAL"] += 3000.0
+    records.loc[bad, "CHI2"] = 1e6
+    cuts = gates.fake_quality_cuts(records, n_boot=20)
+    every = cuts[cuts["bin"] == "all"].set_index(["cut", "set"])
+    for name in ("model", "transplant"):
+        assert every.loc[("none", name), "n_outliers"] > every.loc[("chi2 ratio > 3", name), "n_outliers"]
+    context = gates.des_context(records, n_boot=20)
+    assert list(context["sb_mag"]) == [20.5, 21.0, 22.0, 22.5, 24.5, 26.0, 26.5]
