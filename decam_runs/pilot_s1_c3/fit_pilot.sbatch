@@ -16,15 +16,18 @@
 # node, 64 x 5.8 GiB = 371 GiB of about 450 GiB free, since a whole stretch of the list is C3 targets.
 # All 10,566 targets: about 2,000 core-hours (a projection, +/- 25 per cent), most of it C3.
 # Tunables: sbatch --export=ALL,FIT_PROCS=..,FIT_WORKERS=..,FIT_SKIP_FAKES=1,FIT_NAME_REGEX=.. and --time.
-CAMPARI_SNAPSHOT_NAME=campari-4c998c44
+CAMPARI_SNAPSHOT_NAME=campari-46a4fdad
 AREA=pilot
 source /global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/pilot_s1_c3/post_env.sh
 # Under run_interactive_nodes.sh, NODE_INDEX and SLICE=i/n give this node's share; under sbatch the array does.
 FIT_TASK=${NODE_INDEX:-${SLURM_ARRAY_TASK_ID:-0}}
 FIT_TASKS=${SLICE:+${SLICE#*/}}; FIT_TASKS=${FIT_TASKS:-4}
 FIT_PROCS=${FIT_PROCS:-8} FIT_WORKERS=${FIT_WORKERS:-8}
-# The settings fixed on fakes, stars and blank sky of the smoke runs: pixel and epoch rejection, a joint position
-# fit over bands, and the bright-host error model. FIT_NAME_REGEX and FITS can be set by the caller for test runs.
-FIT_EXTRA_ARGS=${FIT_EXTRA_ARGS:-"--reject --fit-position joint --error-model"}
-[ -n "${FITS_NAME:-}" ] && FITS=$BASE/$FITS_NAME
+# The settings fixed on fakes, stars and blank sky: pixel and epoch rejection, a joint position fit over bands, the
+# bright-host error model, and starting positions of the supernova candidates from v2/positions_sn.csv (the DES
+# catalogue coordinates are 1.3 px off, see build_positions.py). FIT_NAME_REGEX and FITS_NAME can be set by the caller.
+# Fits go to fits_pos2. The stars, blank positions and fakes were fitted into fits/ before the table existed; it does
+# not list them, so their fits are the same and were not repeated (gates_pilot.sbatch reads fits/).
+FIT_EXTRA_ARGS=${FIT_EXTRA_ARGS:-"--reject --fit-position joint --error-model --positions $PILOT/v2/positions_sn.csv"}
+FITS=$BASE/${FITS_NAME:-fits_pos2}
 source /global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/pilot_s1_c3/fit_run.sh
