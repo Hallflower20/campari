@@ -18,7 +18,7 @@ from galsim import roman
 from snappl.psf import PSF
 from snappl.logger import SNLogger
 from snappl.config import Config
-from campari.utils import print_mem
+from campari.utils import is_roman_band, print_mem
 
 # This supresses a warning because the Open Universe Simulations dates are not
 # FITS compliant.
@@ -288,8 +288,6 @@ def construct_static_scene(ra=None, dec=None, sca_wcs=None, x_loc=None, y_loc=No
     # For testing purposes, sometimes the grid is exactly one point, so we force it to be 1d.
     x_sca = np.atleast_1d(x_sca)
     y_sca = np.atleast_1d(y_sca)
-    bpass = roman.getBandpasses()[band]
-
     cfg = Config.get()
     psfclass = cfg.value("photometry.campari.psf.galaxy_class")
     galaxy_psf_kwargs = _parse_psf_kwargs(cfg.value("photometry.campari.psf.galaxy_kwargs", default=[]))
@@ -298,17 +296,21 @@ def construct_static_scene(ra=None, dec=None, sca_wcs=None, x_loc=None, y_loc=No
 
     psfs = np.zeros((stampsize * stampsize, num_grid_points))
 
-    sed = galsim.SED(
-        galsim.LookupTable([100, 2600], [1, 1], interpolant="linear"), wave_type="nm", flux_type="fphotons"
-    )
+    # This galsim point-source object needs a Roman bandpass, and the stamp loop below does not use it. Only
+    # build it for Roman bands, so that other instruments (e.g. DECam g, r, i, z) do not raise a KeyError here.
+    if is_roman_band(band):
+        bpass = roman.getBandpasses()[band]
+        sed = galsim.SED(
+            galsim.LookupTable([100, 2600], [1, 1], interpolant="linear"), wave_type="nm", flux_type="fphotons"
+        )
 
-    if pixel:
-        point = galsim.Pixel(0.1) * sed
-    else:
-        point = galsim.DeltaFunction()
-        point *= sed
+        if pixel:
+            point = galsim.Pixel(0.1) * sed
+        else:
+            point = galsim.DeltaFunction()
+            point *= sed
 
-    point = point.withFlux(1, bpass)
+        point = point.withFlux(1, bpass)
 
     observation_id = image.observation_id if image is not None else None
     sca = image.sca if image is not None else None

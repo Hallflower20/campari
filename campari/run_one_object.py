@@ -174,12 +174,17 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
 
     banner("Building Model")
 
+    # Pixel scale in arcsec/pixel, used only for the local surface brightness. Defaults to the Roman WFI
+    # value; set photometry.campari.pixel_scale for other instruments (e.g. 0.263 for DECam).
+    pixel_scale = Config.get().value("photometry.campari.pixel_scale", default=0.11)
     no_transient_cutouts = [a for a in cutout_image_list if a.mjd < diaobj.mjd_start or a.mjd > diaobj.mjd_end]
     if len(no_transient_cutouts) > 0:
-        LSB = calculate_local_surface_brightness(no_transient_cutouts, cutout_pix=2, zp=common_zpt)
+        LSB = calculate_local_surface_brightness(no_transient_cutouts, cutout_pix=2, zp=common_zpt,
+                                                 pixel_scale=pixel_scale)
     else:
         # This is used for stars only, essentially. LSB just can't be None.
-        LSB = calculate_local_surface_brightness(cutout_image_list, cutout_pix=2, zp=common_zpt)
+        LSB = calculate_local_surface_brightness(cutout_image_list, cutout_pix=2, zp=common_zpt,
+                                                 pixel_scale=pixel_scale)
 
     # Build the backgrounds loop
     model_results = []

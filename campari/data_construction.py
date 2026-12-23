@@ -17,7 +17,7 @@ from snappl.imagecollection import ImageCollection
 from snappl.logger import SNLogger
 
 # Campari
-from campari.utils import (calculate_background_level, print_mem)
+from campari.utils import (calculate_background_level, convert_band_name, print_mem)
 
 # This supresses a warning because the Open Universe Simulations dates are not
 # FITS compliant.
@@ -190,7 +190,10 @@ def construct_one_image(indx=None, image=None, band=None, ra=None, dec=None, siz
     """
     if band is None:
         raise ValueError("band must be specified.")
-    if image.band[1:] != band[1:]:  # Ignore letter
+    # Compare canonical band names. For Roman this treats the two naming conventions (F106 / Y106) as the same
+    # band, as the old "ignore the first letter" comparison did. For single-letter bands (e.g. DECam g, r, i, z)
+    # it requires an exact match; ignoring the first letter there would match every band with every other.
+    if convert_band_name(image.band) != convert_band_name(band):
         SNLogger.debug(f"Image band {image.band} does not match intended band {band}. Returning None")
         image.free()
         del image

@@ -331,10 +331,19 @@ lettered_band_dicts = {
     }
 
 
-def convert_band_name(old_band):
-    """This function takes in band names that begin with F and returns their corresponding lettered version."""
+def is_roman_band(band):
+    """True if band is one of the Roman WFI band names campari knows about (either naming convention)."""
+    return band in lettered_band_dicts
 
-    band = lettered_band_dicts[old_band]
+
+def convert_band_name(old_band):
+    """This function takes in band names that begin with F and returns their corresponding lettered version.
+
+    Band names that are not Roman WFI bands (e.g. the DECam bands g, r, i, z, Y) are returned unchanged, so
+    that campari can run on other instruments.
+    """
+
+    band = lettered_band_dicts.get(old_band, old_band)
 
     return band
 
