@@ -6,7 +6,7 @@ INPUTS
   template inventory: /pscratch/sd/x/xhall/DESIRT/COSMOLOGY/rerun/des1517-max80-20261219/inventory/local_template_exposures.csv
   archive metadata  : /pscratch/sd/x/xhall/DESIRT/COSMOLOGY/misc/cosmology/exposures_latest_public_20261214.csv
   DES-SN5YR HEAD    : /pscratch/sd/x/xhall/DESIRT/COSMOLOGY/validation/des_sn_public/DES-SN5YR_c9a4fca/DES-SN5YR_DES_HEAD.FITS.gz
-  identifier list   : /global/cfs/cdirs/desicollab/users/xhall/GitHub/DECAM_FOLLOWUP_COSMOLOGY/config/des_sn5yr_hd_cids.csv
+  identifier list   : /global/homes/x/xhall/GitHub/decam-cosmology-pipeline/src/decam_cosmology/data/des_sn5yr_hd_cids.csv
   standards         : /global/cfs/cdirs/desicollab/users/xhall/CATALOGS/DES_6yr_CalibStarCat/des_y6_fgcm_v3_3_1
   Gaia DR4          : /global/cfs/cdirs/desicollab/users/xhall/CATALOGS/gaia_dr4/gaia
   The templates/inventory/local_exposures.csv copy (Nov 28) is equal row for row to the science
