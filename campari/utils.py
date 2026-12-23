@@ -61,6 +61,12 @@ class campari_lightcurve_model:
         sca_y_locations=None,
         original_zpts=None,
         common_zpt=None,
+        flux_cov=None,
+        chi2_per_image=None,
+        npix_per_image=None,
+        sky_fit=None,
+        sky_fit_err=None,
+        solver_diagnostics=None,
     ):
         """Initialize the Campari lightcurve model with the SNID and its properties.
         Parameters
@@ -115,6 +121,20 @@ class campari_lightcurve_model:
         common_zpt: float
             The common zpt that campari re-zeropoints all images to. This is the zpt of the
             first image in image_list.
+
+        The following are only filled in by the block solver (photometry.campari.solver: block), and are None
+        otherwise. "Per image" arrays are in the order of cutout_image_list.
+        flux_cov: np.ndarray
+            The full covariance matrix of flux. Fluxes that the data do not determine have an infinite variance and
+            zero covariance with the others.
+        chi2_per_image: np.ndarray
+            Weighted sum of squared residuals of each image.
+        npix_per_image: np.ndarray
+            Number of pixels of each image with nonzero weight.
+        sky_fit, sky_fit_err: np.ndarray
+            Fitted sky constant of each image and its uncertainty, if subtract_background_method is "fit".
+        solver_diagnostics: dict
+            Rank, condition number, flags etc. See campari.solver.
         """
         self.diaobj = diaobj
         self.flux = flux
@@ -144,6 +164,12 @@ class campari_lightcurve_model:
         self.sca_y_locations = sca_y_locations
         self.original_zpts = original_zpts
         self.common_zpt = common_zpt
+        self.flux_cov = flux_cov
+        self.chi2_per_image = chi2_per_image
+        self.npix_per_image = npix_per_image
+        self.sky_fit = sky_fit
+        self.sky_fit_err = sky_fit_err
+        self.solver_diagnostics = solver_diagnostics
 
 
 def gaussian(x, A, mu, sigma):

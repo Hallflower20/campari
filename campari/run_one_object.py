@@ -1,4 +1,5 @@
 # Standard Library
+from collections import deque
 import pathlib
 import warnings
 
@@ -22,6 +23,7 @@ from campari.model_building import (
     build_model_for_one_image,
 )
 from campari.plotting import plot_cutouts
+from campari.solver import SceneAccumulator
 from campari.utils import (banner, calculate_local_surface_brightness, campari_lightcurve_model,
                            convert_band_name, get_weights)
 from snappl.config import Config
@@ -67,6 +69,132 @@ def _build_model_for_one_image_worker(index, kwarg_dict):
     return build_model_for_one_image(image=image, image_index=index, whole_sca_wcs=whole_sca_wcs, **kwarg_dict)
 
 
+def _iterate_models(indices, cutout_image_list, whole_sca_wcs_list, kwarg_dict, nprocs):
+    """Yield (index, grid array, transient array) from build_model_for_one_image for each index, in order.
+
+    At most 2 * nprocs results exist at any time, so memory does not grow with the number of images.
+    """
+    if nprocs > 1:
+        global _shared_image_list, _shared_whole_sca_wcs_list
+        _shared_image_list = cutout_image_list
+        _shared_whole_sca_wcs_list = whole_sca_wcs_list
+        with multiprocessing.get_context("fork").Pool(nprocs) as pool:
+            pending = deque()
+            for i in indices:
+                if len(pending) == 2 * nprocs:
+                    j, result = pending.popleft()
+                    yield j, *result.get()
+                pending.append((i, pool.apply_async(_build_model_for_one_image_worker, args=(i, kwarg_dict))))
+            while pending:
+                j, result = pending.popleft()
+                yield j, *result.get()
+    else:
+        for i in indices:
+            yield i, *build_model_for_one_image(image=cutout_image_list[i], image_index=i,
+                                                whole_sca_wcs=whole_sca_wcs_list[i], **kwarg_dict)
+
+
+def _fit_block(cutout_image_list, whole_sca_wcs_list, weights, num_detect_images, kwarg_dict, nprocs):
+    """Fit the scene model with campari.solver, one image at a time, without building the global design matrix.
+
+    The images must be sorted with the detection images last, as in run_one_object. The sky constant of
+    subtract_background_method == "fit" is a parameter private to each image here.
+
+    The model images need the design arrays again after the solution is known. They are kept in memory
+    up to photometry.campari.solver_cache_gb (default 2), and rebuilt for the images beyond that.
+
+    Returns a dict of campari_lightcurve_model arguments. best_fit_model_values has the same layout as in the dense
+    solver: grid, then one sky per image if the sky is fit, then one flux per image (0 if not a detection image).
+    """
+    num_images = len(cutout_image_list)
+    fit_sky = kwarg_dict["subtract_background_method"] == "fit"
+    grid_size = np.size(kwarg_dict["ra_grid"])
+    prebuilt_psf = kwarg_dict["prebuilt_psf_matrix"]
+    prebuilt_sn = kwarg_dict["prebuilt_sn_matrix"]
+    if prebuilt_psf is not None and prebuilt_psf.shape[1] not in (grid_size, grid_size + num_images * fit_sky):
+        raise ValueError(f"The prebuilt PSF matrix has {prebuilt_psf.shape[1]} columns, but the grid has {grid_size} "
+                         "points.")
+    # The model builder would append a sky column for every image to every image's array.
+    kwarg_dict = kwarg_dict | {"subtract_background_method": None}
+    labels = ("sky",) if fit_sky else ()
+
+    def design(i, bg_model, transient_model):
+        npix = cutout_image_list[i].data.size
+        if prebuilt_psf is not None:
+            bg_model = prebuilt_psf[i * npix:(i + 1) * npix, :grid_size]
+        columns = [np.ones(npix)] if fit_sky else []
+        sn_index = i - (num_images - num_detect_images)
+        if sn_index >= 0:
+            sn_model = prebuilt_sn[sn_index] if prebuilt_sn is not None else transient_model
+            columns.insert(0, np.asarray(sn_model, dtype=float).ravel())
+        return bg_model, np.array(columns).reshape(-1, npix).T, ("sn",) * (sn_index >= 0) + labels
+
+    data = [im.data.flatten() for im in cutout_image_list]
+    cache_bytes = Config.get().value("photometry.campari.solver_cache_gb", default=2) * 1e9
+    cache = {}
+    accumulator = SceneAccumulator(grid_size)
+    for i, bg_model, transient_model in _iterate_models(range(num_images), cutout_image_list, whole_sca_wcs_list,
+                                                        kwarg_dict, nprocs):
+        A, L, names = design(i, bg_model, transient_model)
+        accumulator.add_image(A, L, data[i], weights[i], names)
+        # Slices of a prebuilt matrix cost nothing to keep.
+        cache_bytes -= A.nbytes if prebuilt_psf is None else 0
+        if cache_bytes >= 0:
+            cache[i] = (A, L)
+
+    banner("Solving Photometry")
+    solution = accumulator.solve()
+    diagnostics = solution.diagnostics | {
+        "flux_flag": solution.flux_flag,
+        "sky_flag": solution.params["sky"].flag if fit_sky else None,
+        "n_images_rebuilt": num_images - len(cache),
+    }
+    SNLogger.debug(f"Block solver diagnostics: {diagnostics}")
+    if np.any(solution.flux_flag):
+        SNLogger.warning(f"{np.sum(solution.flux_flag != 0)} of {num_detect_images} fluxes are poorly or not at all "
+                         "determined by the data. See flux_flag in solver_diagnostics and campari.solver.")
+
+    # Model images.
+    model_images = [None] * num_images
+    galaxy_only_model_images = [None] * num_images
+
+    def store_models(i, A, L):
+        model_images[i] = solution.evaluate_image(i, A, L, data[i], weights[i])
+        galaxy_only_model_images[i] = solution.image_model(i, A, L, exclude=("sn",))
+
+    rebuild = [i for i in range(num_images) if i not in cache]
+    for i in list(cache):
+        store_models(i, *cache.pop(i))
+    for i, bg_model, transient_model in _iterate_models(rebuild, cutout_image_list, whole_sca_wcs_list, kwarg_dict,
+                                                        nprocs):
+        store_models(i, *design(i, bg_model, transient_model)[:2])
+
+    # As in the dense solver, NaN pixels are returned as 0 with zero weight, and wgt_matrix is the square root of
+    # the weights.
+    images = np.concatenate(data)
+    wgt_matrix = np.sqrt(np.concatenate(weights))
+    wgt_matrix[np.isnan(images)] = 0
+    images[np.isnan(images)] = 0
+
+    sky = solution.params.get("sky")
+    sn_values = np.concatenate([np.zeros(num_images - num_detect_images), solution.flux])
+    return {
+        "flux": solution.flux if num_detect_images > 0 else None,
+        "sigma_flux": solution.flux_sigma if num_detect_images > 0 else None,
+        "flux_cov": solution.flux_cov if num_detect_images > 0 else None,
+        "images": images,
+        "wgt_matrix": wgt_matrix,
+        "model_images": np.concatenate(model_images),
+        "galaxy_only_model_images": np.concatenate(galaxy_only_model_images),
+        "best_fit_model_values": np.concatenate([solution.grid, sky.value if fit_sky else [], sn_values]),
+        "chi2_per_image": solution.chi2_per_image,
+        "npix_per_image": solution.npix_per_image,
+        "sky_fit": sky.value if fit_sky else None,
+        "sky_fit_err": sky.sigma if fit_sky else None,
+        "solver_diagnostics": diagnostics,
+    }
+
+
 # Global variables
 huge_value = 1e32
 SNLogger.set_level("DEBUG")
@@ -88,6 +216,12 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
     sn_matrix = []
 
     percentiles = []
+
+    # "dense" stacks all images into one matrix. "block" eliminates each image's own parameters first (see
+    # campari.solver), and is needed when there are too many images for the dense matrix to fit in memory.
+    solver = Config.get().value("photometry.campari.solver", default="dense")
+    if solver not in ("dense", "block"):
+        raise ValueError(f"photometry.campari.solver must be 'dense' or 'block', not {solver!r}.")
 
     # Grab the WCS of each whole SCA before we throw away the full images. The cutouts only carry a cutout WCS,
     # but the PSFs must be evaluated at the object's location on the full SCA. get_wcs() only reads the header,
@@ -161,7 +295,7 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
     # make sense.
     num_total_images = len(cutout_image_list)
     num_nondetect_images = num_total_images - num_detect_images
-    if make_initial_guess and num_nondetect_images != 0 and grid_type != "none":
+    if solver == "dense" and make_initial_guess and num_nondetect_images != 0 and grid_type != "none":
         SNLogger.debug("Making initial guess for the model")
         x0test = generate_guess(cutout_image_list[:num_nondetect_images],
                                 ra_grid, dec_grid)
@@ -195,6 +329,24 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
                   "num_total_images": num_total_images,
                   "num_detect_images": num_detect_images, "prebuilt_psf_matrix": prebuilt_psf_matrix,
                   "prebuilt_sn_matrix": prebuilt_sn_matrix, "subtract_background_method": subtract_background_method}
+
+    if solver == "block":
+        if save_model:
+            SNLogger.warning("save_model is ignored by the block solver, which never builds the full matrices.")
+        if weighting:
+            weights = get_weights(cutout_image_list, diaobj.ra, diaobj.dec, gaussian_var=gaussian_var,
+                                  cutoff=cutoff, error_floor=error_floor, allowed_pixel_flags=allowed_pixel_flags)
+        else:
+            weights = [np.ones(size**2)] * num_total_images
+        fit = _fit_block(cutout_image_list, whole_sca_wcs_list, weights, num_detect_images, kwarg_dict, nprocs)
+        mjd = np.array([im.mjd for im in cutout_image_list])
+        sca_xs, sca_ys = map(list, zip(*[wcs.world_to_pixel(diaobj.ra, diaobj.dec) for wcs in whole_sca_wcs_list]))
+        return campari_lightcurve_model(
+            ra_grid=ra_grid, dec_grid=dec_grid, LSB=LSB, sca_x_locations=sca_xs, sca_y_locations=sca_ys,
+            cutout_image_list=cutout_image_list, galaxy_images=np.array(galaxy_images), noise_maps=np.array(noise_maps),
+            diaobj=diaobj, object_type=object_type, sky_background=sky_background,
+            pre_transient_images=np.sum(mjd < diaobj.mjd_start), post_transient_images=np.sum(mjd > diaobj.mjd_end),
+            original_zpts=original_zpts, common_zpt=common_zpt, **fit)
 
     if nprocs > 1:
         SNLogger.debug(f"Using {nprocs} processes for model building")

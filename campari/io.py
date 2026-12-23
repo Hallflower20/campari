@@ -100,6 +100,12 @@ def build_lightcurve(diaobj, lc_model, obj_pos_prov=None, dbclient=None, cam_pro
             data_dict["sky_rms"].append(0.0)  # placeholder for now XXX TODO
             data_dict["NEA"].append(0.0)  # placeholder for now XXX TODO
 
+    # Only the block solver provides these.
+    if lc_model.chi2_per_image is not None:
+        in_window = [diaobj.mjd_start <= img.mjd <= diaobj.mjd_end for img in cutout_image_list]
+        data_dict["chi2"] = np.asarray(lc_model.chi2_per_image)[in_window]
+        data_dict["npix"] = np.asarray(lc_model.npix_per_image)[in_window]
+
     meta_dict["band"] = band  # I don't ever expect campari to do multi-band fitting so just store the one band.
     meta_dict["diaobject_position_id"] = None  # placeholder for now XXX TODO
     meta_dict["provenance_id"] = str(cam_prov.id) if cam_prov.id is not None else None
@@ -119,6 +125,7 @@ def build_lightcurve(diaobj, lc_model, obj_pos_prov=None, dbclient=None, cam_pro
     lc.image_list = image_list
     lc.diaobj = diaobj
     lc.provenance_object = cam_prov
+    lc.flux_cov = lc_model.flux_cov
 
     return lc
 
@@ -165,6 +172,8 @@ def save_lightcurve(lc=None, identifier=None, psftype=None, output_path=None,
     None, saves the lightcurve to a ecsv file.
     The file name is:
     <output_path>/identifier_band_psftype_lc.ecsv
+    If lc has a flux_cov attribute that is not None, that matrix is saved next to the lightcurve, in a file with the
+    same name but with the extension replaced by _fluxcov.npy. Rows are in the order of the lightcurve.
     """
     band = lc.meta["band"]
     SNLogger.debug(f"saving lightcurve for diaobject id={identifier}, band={band}, psftype={psftype}")
@@ -202,6 +211,14 @@ def save_lightcurve(lc=None, identifier=None, psftype=None, output_path=None,
         lc.write(
             base_dir=output_path, filepath=filepath, filetype="ecsv", overwrite=overwrite
         )
+    lc_path = pathlib.Path(lc.base_dir if output_path is None else output_path) / lc.filepath
+    cov_path = lc_path.with_name(f"{lc_path.stem}_fluxcov.npy")
+    flux_cov = getattr(lc, "flux_cov", None)
+    if flux_cov is not None:
+        np.save(cov_path, flux_cov)
+    else:
+        # Don't leave the covariance of an overwritten lightcurve next to the new one.
+        cov_path.unlink(missing_ok=True)
     # Return the lc so we can have the snappl generated filepath
     return lc
 
