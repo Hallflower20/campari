@@ -1,0 +1,9 @@
+# Fake plan of the S1 + C3 pilot. Numbers are per field: 2,000 fakes per field, half PSF-model and half
+# real-star transplants, no deliberate perturbations (those go in a separate small plan).
+# Build with (from the repository root):
+#   python -m campari.decam.fakes --exposures decam_runs/pilot_s1_c3/exposures_default.csv \
+#       --avoid decam_runs/pilot_s1_c3/targets_real.csv --out-dir decam_runs/pilot_s1_c3/fakes \
+#       --seed 20261223 --settings decam_runs/pilot_s1_c3/fakes/fake_plan.yaml
+n_host: 1200
+n_blank: 500
+n_gradient: 300
