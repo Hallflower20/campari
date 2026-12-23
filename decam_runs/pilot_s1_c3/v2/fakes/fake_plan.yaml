@@ -1,0 +1,13 @@
+# Fake plan of the S1 + C3 pilot (v2 lists). Numbers are per field: 2,300 fakes per field, half PSF-model and
+# half real-star transplants, no deliberate perturbations.
+# Changes from the smoke plan, both from what the smoke run with fakes showed:
+#   n_gradient 300 -> 600: bins of host surface brightness brighter than 21 mag/arcsec^2 held only 13-57 fakes;
+#   blank_radius 5 -> 10 arcsec: a "blank-sky" fake sat in the wings of a bright source.
+# Build with (from the repository root):
+#   python -m campari.decam.fakes --exposures decam_runs/pilot_s1_c3/exposures_default.csv \
+#       --avoid decam_runs/pilot_s1_c3/v2/targets_real.csv --out-dir decam_runs/pilot_s1_c3/v2/fakes \
+#       --seed 20261224 --settings decam_runs/pilot_s1_c3/v2/fakes/fake_plan.yaml
+n_host: 1200
+n_blank: 500
+n_gradient: 600
+blank_radius: 10.0

@@ -18,6 +18,19 @@ awk -F, 'FNR == 1 { for (i = 1; i <= NF; i++) if ($i == "name") c = i; next } { 
     sort -u > "$logdir/windowed.txt"
 comm -12 "$logdir/bundles.txt" "$logdir/windowed.txt" > "$logdir/names.txt"
 echo "bundles $(wc -l < "$logdir/bundles.txt"), with a window $(wc -l < "$logdir/names.txt")"
+# Optional: FIT_NAME_REGEX keeps only matching target names (e.g. '^(FAKE_|BLANK_)' for a scan of fit settings on
+# fakes and blank sky); FIT_CONFIG is a campari config file used in place of the packaged DECam one.
+if [ -n "${FIT_NAME_REGEX:-}" ]; then
+    grep -E -- "$FIT_NAME_REGEX" "$logdir/names.txt" > "$logdir/names.filtered" || true
+    mv "$logdir/names.filtered" "$logdir/names.txt"
+    echo "after name filter $FIT_NAME_REGEX: $(wc -l < "$logdir/names.txt")"
+fi
+config_args=()
+if [ -n "${FIT_CONFIG:-}" ]; then
+    [ -s "$FIT_CONFIG" ] || { echo "no config $FIT_CONFIG" >&2; exit 2; }
+    config_args=(--config "$FIT_CONFIG"); echo "config $FIT_CONFIG"
+fi
+echo "fits go to $FITS"
 
 truth_args=()
 if grep -q '^FAKE_' "$logdir/names.txt"; then
@@ -43,7 +56,8 @@ for ((k = 0; k < FIT_PROCS; k++)); do
     awk -v n="$total" -v s="$((FIT_TASK * FIT_PROCS + k))" '(NR - 1) % n == s' "$logdir/names.txt" > "$logdir/names_$k.txt"
     [ -s "$logdir/names_$k.txt" ] || continue
     "${PYTHON[@]}" -m campari.decam.fit_batch --bundles "$BUNDLES" --windows "${WINDOW_TABLES[@]}" \
-        "${truth_args[@]}" --out-dir "$FITS" --names-file "$logdir/names_$k.txt" --workers "$FIT_WORKERS" \
+        "${truth_args[@]}" "${config_args[@]}" --out-dir "$FITS" --names-file "$logdir/names_$k.txt" \
+        --workers "$FIT_WORKERS" \
         > "$logdir/proc_$k.log" 2>&1 &
     pids[k]=$!
 done

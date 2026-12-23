@@ -23,8 +23,8 @@ case "${AREA:?set AREA}" in
     smoke_fakes)
            BASE=$RUN/smoke_fakes; TARGET_LISTS=("$PILOT/targets_all.csv"); EXPOSURE_LIST=$PILOT/exposures_smoke.csv
            WINDOW_TABLES=("$PILOT/windows_real.csv" "$PILOT/fakes/windows_fake.csv") ;;
-    pilot) BASE=$RUN; TARGET_LISTS=("$PILOT/targets_all.csv"); EXPOSURE_LIST=$PILOT/exposures_default.csv
-           WINDOW_TABLES=("$PILOT/windows_real.csv" "$PILOT/fakes/windows_fake.csv") ;;
+    pilot) BASE=$RUN; TARGET_LISTS=("$PILOT/v2/targets_all.csv"); EXPOSURE_LIST=$PILOT/exposures_default.csv
+           WINDOW_TABLES=("$PILOT/v2/windows_real.csv" "$PILOT/v2/fakes/windows_fake.csv") ;;
     *) echo "AREA must be smoke, smoke_fakes or pilot" >&2; return 2 ;;
 esac
 SHARDS=$BASE/shards

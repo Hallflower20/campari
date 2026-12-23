@@ -16,13 +16,16 @@ import glob
 import os
 import re
 import sys
+import warnings
 
 sys.dont_write_bytecode = True
 
 import healpy as hp
 import numpy as np
 import pandas as pd
+from astropy.io import fits
 from astropy.time import Time
+from astropy.wcs import WCS
 from scipy.spatial import cKDTree
 
 from decam_cosmology.blinding import read_whitelisted_fits_columns
@@ -40,6 +43,7 @@ CIDS = "/global/homes/x/xhall/GitHub/decam-cosmology-pipeline/src/decam_cosmolog
 CAT = "/global/cfs/cdirs/desicollab/users/xhall/CATALOGS"
 DESCAT = CAT + "/DES_6yr_CalibStarCat/des_y6_fgcm_v3_3_1"
 GAIA = CAT + "/gaia_dr4/gaia"
+LSCAT = CAT + "/LSDR11/ls_dr11_south"
 
 PROPID = "2012B-0001"
 BANDS = list("griz")
@@ -50,8 +54,16 @@ EXP_RADIUS = 1.1          # deg, exposure pointing from field centre
 SRC_RADIUS = 1.05         # deg, stars and blanks from field centre
 CAT_RADIUS = 1.2          # deg, catalogue cone (superset of SRC_RADIUS)
 SN_RADIUS = 1.15          # deg, SN target if this close to the S1 or C3 centre
-ISOLATION = 6.0           # arcsec, stars
-BLANK_EXCL = 10.0         # arcsec, blanks
+EPOCH = 2015.9            # star positions (middle of the five DES seasons)
+PM_MAX = 10.0             # mas/yr, stars
+STAR_SN_EXCL = 15.0       # arcsec, stars from every SN-list target
+EDGE_ARCSEC = 20.0        # arcsec, minimum distance from a CCD edge in the reference exposure
+DEAD_CCDS = (2, 31, 61)   # DECam CCDs dead or unreliable for part or all of the DES seasons
+BLANK_EXCL = 10.0         # arcsec, blanks from any catalogued source
+BLANK_TARGET_EXCL = 15.0  # arcsec, blanks from SN and star targets
+BRIGHT = ((16, 30.0), (13, 60.0), (10, 120.0), (8, 300.0))   # (Gaia G below, exclusion radius arcsec)
+BLEED_G, BLEED_LENGTH, BLEED_HALF_WIDTH = 10.0, 300.0, 10.0  # strip along RA about G < 10 stars
+N_TRIAL = 3_000_000
 MAG_EDGES = np.arange(17.0, 21.5001, 0.5)
 N_STAR, N_BLANK = 300, 300
 SEED = 20261222
@@ -279,13 +291,59 @@ def load_catalogues(centres, f):
     dcols = ["FGCM_ID", "RA", "DEC", "FLAG"] + [p + b for p in ("MAG_STD_", "MAGERR_STD_", "NGOOD_")
                                                 for b in "GRIZ"]
     des = read_cone(DESCAT, dcols, r0, d0, CAT_RADIUS, "RA", "DEC").reset_index(drop=True)
-    gcols = ["source_id", "ra", "dec", "ref_epoch", "pmra", "pmdec", "phot_g_mean_mag", "phot_variable_flag"]
+    gcols = ["source_id", "ra", "dec", "ref_epoch", "pmra", "pmdec", "phot_g_mean_mag", "phot_variable_flag",
+             "astrometric_params", "ruwe", "ipd_frac_multi_peak", "visibility_periods_used"]
     gaia = read_cone(GAIA, gcols, r0, d0, CAT_RADIUS, "ra", "dec").reset_index(drop=True)
-    return des, gaia
+    # positions at EPOCH (pmra includes cos dec); sources without proper motion stay at the reference epoch
+    dtime = EPOCH - gaia.ref_epoch.to_numpy(float)
+    pmra = np.nan_to_num(gaia.pmra.to_numpy(float))
+    pmdec = np.nan_to_num(gaia.pmdec.to_numpy(float))
+    gaia["dec_ep"] = gaia.dec + pmdec * dtime / 3.6e6
+    gaia["ra_ep"] = (gaia.ra + pmra * dtime / 3.6e6 / np.cos(np.radians(gaia.dec))) % 360.0
+    ls = read_cone(LSCAT, ["RA", "DEC", "TYPE", "FLUX_G", "FLUX_R", "FLUX_Z", "SHAPE_R", "MASKBITS"],
+                   r0, d0, CAT_RADIUS, "RA", "DEC").reset_index(drop=True)
+    return des, gaia, ls
+
+
+def ccd_footprints(exp, centres, f):
+    """Per-CCD WCS from the headers of one reference exposure (no pixel data are read)."""
+    r0, d0, _ = centres[f]
+    d = exp[exp.default_use & (exp.field == f) & (exp.band == "r") & (exp.exptime >= 90)].copy()
+    meta = pd.read_csv(INV, usecols=["expnum", "ra", "dec"]).set_index("expnum")
+    d["off"] = sep_deg(meta.ra.reindex(d.expnum).to_numpy(float), meta.dec.reindex(d.expnum).to_numpy(float), r0, d0)
+    ref = d.dropna(subset=["off"]).sort_values(["off", "expnum"]).iloc[0]
+    ccds = []
+    with fits.open(ref.image_path) as hdul:
+        for h in hdul[1:]:
+            hdr = h.header
+            if "CCDNUM" not in hdr or int(hdr["CCDNUM"]) in DEAD_CCDS:
+                continue
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                w = WCS(hdr)
+            nx, ny = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
+            ra_c, dec_c = w.wcs_pix2world([[nx / 2, ny / 2]], 1)[0]
+            ccds.append((int(hdr["CCDNUM"]), w, nx, ny, ra_c, dec_c, float(hdr["CD1_2"])))
+    return int(ref.expnum), ccds
+
+
+def assign_ccd(ra, dec, ccds):
+    """CCD number of each position in the reference exposure, 0 if off silicon or near an edge."""
+    ra, dec = np.asarray(ra, float), np.asarray(dec, float)
+    out = np.zeros(len(ra), int)
+    edge = EDGE_ARCSEC / 0.263
+    for num, w, nx, ny, ra_c, dec_c, _ in ccds:
+        near = np.flatnonzero(sep_deg(ra, dec, ra_c, dec_c) < 0.2)
+        if not len(near):
+            continue
+        x, y = w.wcs_world2pix(ra[near], dec[near], 1)
+        inside = (x > edge) & (x < nx - edge) & (y > edge) & (y < ny - edge)
+        out[near[inside]] = num
+    return out
 
 
 def spread_pick(cand, quota, cell_count, rng):
-    """Pick ``quota`` rows, always from the least occupied sky cell that still has a candidate."""
+    """Pick ``quota`` rows, always from the least occupied CCD that still has a candidate."""
     pools = {c: list(rng.permutation(g.index.to_numpy())) for c, g in cand.groupby("cell")}
     chosen = []
     while len(chosen) < quota and pools:
@@ -298,78 +356,208 @@ def spread_pick(cand, quota, cell_count, rng):
     return chosen
 
 
-def sky_cell(ra, dec, ra0, dec0):
-    """36 equal-area cells: 3 annuli x 12 position-angle sectors."""
-    dx = (ra - ra0) * np.cos(np.radians(dec0))
-    dy = dec - dec0
-    ring = np.minimum((3 * (np.hypot(dx, dy) / SRC_RADIUS) ** 2).astype(int), 2)
-    sector = ((np.arctan2(dy, dx) + np.pi) / (2 * np.pi) * 12).astype(int) % 12
-    return ring * 12 + sector
+def fill_quota(counts, total):
+    """Equal share per bin; a bin with too few candidates gives all, the rest is shared by the others."""
+    quota = [0] * len(counts)
+    while sum(quota) < total:
+        open_bins = [k for k in range(len(counts)) if quota[k] < counts[k]]
+        if not open_bins:
+            break
+        for k in sorted(open_bins, key=lambda k: quota[k]):
+            if sum(quota) < total:
+                quota[k] += 1
+    return quota
 
 
-def build_stars(centres, f, des, gaia, rng):
+def match_gaia(des, gaia):
+    """Separation (arcsec) and index of the nearest Gaia source (at EPOCH) for every FGCM entry."""
+    dist, idx = cKDTree(xyz(gaia.ra_ep, gaia.dec_ep)).query(xyz(des.RA, des.DEC))
+    return np.degrees(2 * np.arcsin(dist / 2)) * 3600, idx
+
+
+def separation_population(centres, f, des, gaia):
+    """Every FGCM entry within SN_RADIUS of the field centre that has a Gaia source within 1 arcsec."""
     r0, d0, _ = centres[f]
-    dtree = cKDTree(xyz(des.RA, des.DEC))
-    gtree = cKDTree(xyz(gaia.ra, gaia.dec))
+    sep, idx = match_gaia(des, gaia)
+    inside = sep_deg(des.RA.to_numpy(float), des.DEC.to_numpy(float), r0, d0) <= SN_RADIUS
+    m = inside & (sep <= 1.0)
+    g = gaia.iloc[idx[m]].reset_index(drop=True)
+    d = des[m].reset_index(drop=True)
+    good = d.FLAG.isin([0, 16])
+    for b in "GRIZ":
+        good &= d["NGOOD_" + b] > 2
+    dra = (d.RA - g.ra_ep) * np.cos(np.radians(g.dec_ep)) * 3600
+    ddec = (d.DEC - g.dec_ep) * 3600
+    pop = pd.DataFrame(dict(field=f, sep=sep[m], dra=dra, ddec=ddec, r=d.MAG_STD_R, good=good,
+                            pm_ok=g.pmra.notna(),
+                            clean=good & g.pmra.notna() & (g.ruwe < 1.4) & (np.hypot(g.pmra, g.pmdec) <= PM_MAX)))
+    return pop, int(inside.sum()), int((inside & (sep > 1.0)).sum())
+
+
+def separation_report(pops):
+    L = ["Gaia - FGCM separation, whole FGCM standard-star population within "
+         f"{SN_RADIUS} deg of the pilot centres (Gaia DR4 at epoch {EPOCH}, match <= 1 arcsec;",
+         "dRA cos dec and dDec are FGCM minus Gaia, arcsec)"]
+    allpop = pd.concat([p[0] for p in pops.values()])
+    for f, (_, n, nun) in pops.items():
+        L.append(f"  {f}: FGCM entries {n}, without Gaia within 1 arcsec {nun} ({100 * nun / n:.1f}%)")
+
+    def line(label, d):
+        if not len(d):
+            return f"  {label:<38s} n=0"
+        return (f"  {label:<38s} n={len(d):6d}  median {d.sep.median():.3f}  90% {d.sep.quantile(0.9):.3f}  "
+                f">0.1: {(d.sep > 0.1).sum():5d} ({100 * (d.sep > 0.1).mean():.1f}%)  "
+                f">0.2: {(d.sep > 0.2).sum():5d} ({100 * (d.sep > 0.2).mean():.1f}%)  "
+                f"median dRA {d.dra.median():+.3f} dDec {d.ddec.median():+.3f}")
+
+    for f in ["both"] + FIELDS:
+        d = allpop if f == "both" else allpop[allpop.field == f]
+        L.append(line(f"{f}: all matched", d))
+        L.append(line(f"{f}: good griz (FLAG 0/16, NGOOD>2)", d[d.good]))
+        L.append(line(f"{f}: good + PM, ruwe<1.4, pm<=10", d[d.clean]))
+        L.append(line(f"{f}: no Gaia PM (position at 2017.5)", d[~d.pm_ok]))
+    edges = [0, 17, 18, 19, 20, 20.5, 21, 21.5, 25]
+    for a, b in zip(edges[:-1], edges[1:]):
+        d = allpop[allpop.clean & (allpop.r >= a) & (allpop.r < b)]
+        L.append(line(f"both clean, {a} <= r < {b}", d))
+    return L
+
+
+def build_stars(centres, f, des, gaia, sn, ccds, rng):
+    r0, d0, _ = centres[f]
+    sep, idx = match_gaia(des, gaia)
     d = des.copy()
+    d["sep"], d["gaia_idx"] = sep, idx
     good = d.FLAG.isin([0, 16]) & (sep_deg(d.RA.to_numpy(float), d.DEC.to_numpy(float), r0, d0) <= SRC_RADIUS)
     for b in "GRIZ":
         good &= (d["NGOOD_" + b] > 2) & (d["MAG_STD_" + b] > 0) & (d["MAG_STD_" + b] < 40)
         good &= (d["MAGERR_STD_" + b] > 0) & (d["MAGERR_STD_" + b] <= 0.05)
     good &= (d.MAGERR_STD_R <= 0.03) & (d.MAG_STD_R >= MAG_EDGES[0]) & (d.MAG_STD_R < MAG_EDGES[-1])
-    d = d[good].copy()
-    v = xyz(d.RA, d.DEC)
-    n_des = np.array([len(x) for x in dtree.query_ball_point(v, chord(ISOLATION))])
-    near = gtree.query_ball_point(v, chord(ISOLATION))
-    match, keep = [], []
-    for p, n, idx in zip(v, n_des, near):
-        close = [j for j in idx if np.linalg.norm(gtree.data[j] - p) <= chord(1.0)]
-        match.append(close[0] if close else -1)
-        keep.append(n == 1 and len(idx) == len(close) and len(close) <= 1)
-    d["gaia_idx"] = match
-    d = d[np.array(keep)].reset_index(drop=True)
-    d["cell"] = sky_cell(d.RA.to_numpy(float), d.DEC.to_numpy(float), r0, d0)
+    good &= d.sep <= 1.0
+    d = d[good]
+    g = gaia.iloc[d.gaia_idx.to_numpy()]
+    quality = (g.pmra.notna() & g.pmdec.notna() & g.astrometric_params.isin([31, 95]) & (g.ruwe < 1.4)
+               & (g.ipd_frac_multi_peak <= 2) & (g.visibility_periods_used >= 10)
+               & (np.hypot(g.pmra, g.pmdec) <= PM_MAX)
+               & ~g.phot_variable_flag.astype(str).isin(["VARIABLE", "POSSIBLE"])
+               & g.phot_g_mean_mag.notna())
+    d = d[quality.to_numpy()].copy()
+
+    gtree = cKDTree(xyz(gaia.ra_ep, gaia.dec_ep))
+    dtree = cKDTree(xyz(des.RA, des.DEC))
+    g_mag = gaia.phot_g_mean_mag.to_numpy(float)
+    d_r = np.where(des.MAG_STD_R.between(0.01, 40), des.MAG_STD_R, np.nan)
+    keep = []
+    for row, j in zip(d.index, d.gaia_idx):
+        p = gtree.data[j]
+        gn = [k for k in gtree.query_ball_point(p, chord(15.0)) if k != j]
+        dn = [k for k in dtree.query_ball_point(p, chord(15.0)) if k != row]
+        bad = any(np.linalg.norm(gtree.data[k] - p) <= chord(8.0) or g_mag[k] < g_mag[j] for k in gn)
+        bad |= any(np.linalg.norm(dtree.data[k] - p) <= chord(8.0) or d_r[k] < d_r[row] for k in dn)
+        keep.append(not bad)
+    d = d[np.array(keep)].copy()
+    g = gaia.iloc[d.gaia_idx.to_numpy()]
+    # no SN-list target (either field) near the star: candidates include variable stars, and stamps would overlap
+    clear = cKDTree(xyz(sn.ra, sn.dec)).query(xyz(g.ra_ep, g.dec_ep))[0] > chord(STAR_SN_EXCL)
+    d, g = d[clear].copy(), g[clear]
+    d["cell"] = assign_ccd(g.ra_ep, g.dec_ep, ccds)
+    d = d[d.cell > 0].reset_index(drop=True)
     nbin = len(MAG_EDGES) - 1
     d["magbin"] = np.clip(np.digitize(d.MAG_STD_R, MAG_EDGES) - 1, 0, nbin - 1)
-    quota = [N_STAR // nbin + (1 if k < N_STAR % nbin else 0) for k in range(nbin)]
+    counts = [int((d.magbin == k).sum()) for k in range(nbin)]
+    quota = fill_quota(counts, N_STAR)
     cell_count, chosen = {}, []
-    for k in sorted(range(nbin), key=lambda k: (d.magbin == k).sum()):
+    for k in sorted(range(nbin), key=lambda k: counts[k]):
         chosen += spread_pick(d[d.magbin == k], quota[k], cell_count, rng)
     s = d.loc[chosen].sort_values("MAG_STD_R").reset_index(drop=True)
-    out = pd.DataFrame(dict(name=[f"STAR_{f}_{n}" for n in range(1, len(s) + 1)], ra=s.RA, dec=s.DEC,
-                            kind="star", field=f, fgcm_id=s.FGCM_ID.astype(str), fgcm_flag=s.FLAG))
+    g = gaia.iloc[s.gaia_idx.to_numpy()].reset_index(drop=True)
+    out = pd.DataFrame(dict(name=[f"STAR_{f}_{n}" for n in range(1000, 1000 + len(s))],
+                            ra=np.round(g.ra_ep, 8), dec=np.round(g.dec_ep, 8), kind="star", field=f,
+                            fgcm_id=s.FGCM_ID.astype(str), fgcm_flag=s.FLAG))
     for b in "griz":
         out["mag_" + b] = s["MAG_STD_" + b.upper()]
         out["magerr_" + b] = s["MAGERR_STD_" + b.upper()]
         out["ngood_" + b] = s["NGOOD_" + b.upper()]
-    g = gaia.reindex(s.gaia_idx.to_numpy()).reset_index(drop=True)  # index -1 gives NaN
-    out["gaia_source_id"] = pd.array([None if i < 0 else int(gaia.source_id.iat[i]) for i in s.gaia_idx], dtype="Int64")
+    out["gaia_source_id"] = g.source_id.astype("int64")
     for src, dst in (("ra", "gaia_ra"), ("dec", "gaia_dec"), ("ref_epoch", "gaia_ref_epoch"), ("pmra", "pmra"),
                      ("pmdec", "pmdec"), ("phot_g_mean_mag", "gaia_g"), ("phot_variable_flag", "gaia_variable_flag")):
         out[dst] = g[src]
-    return out, len(d), d.groupby("magbin").size().to_dict()
+    out["fgcm_ra"], out["fgcm_dec"] = s.RA, s.DEC
+    out["gaia_fgcm_sep_arcsec"] = np.round(s.sep, 4)
+    for c in ("ruwe", "ipd_frac_multi_peak", "visibility_periods_used", "astrometric_params"):
+        out["gaia_" + c] = g[c]
+    out["ccdnum_ref"] = s.cell
+    return out, len(d), counts
 
 
-def build_blanks(centres, f, des, gaia, sn, rng):
+def build_blanks(centres, f, des, gaia, ls, sn, stars, ccds, rng):
     r0, d0, _ = centres[f]
-    trees = [cKDTree(xyz(des.RA, des.DEC)), cKDTree(xyz(gaia.ra, gaia.dec)), cKDTree(xyz(sn.ra, sn.dec))]
-    n = 20000
+    n = N_TRIAL
     rad = SRC_RADIUS * np.sqrt(rng.random(n))          # uniform in the tangent-plane disc
     phi = 2 * np.pi * rng.random(n)
     dec = d0 + rad * np.sin(phi)
     ra = (r0 + rad * np.cos(phi) / np.cos(np.radians(dec))) % 360.0
     ok = sep_deg(ra, dec, r0, d0) <= SRC_RADIUS
-    v = xyz(ra, dec)
-    for t in trees:
-        ok &= t.query(v)[0] > chord(BLANK_EXCL)
-    bright = gaia[gaia.phot_g_mean_mag < 13.0]
-    if len(bright):
-        ok &= cKDTree(xyz(bright.ra, bright.dec)).query(v)[0] > chord(60.0)
-    d = pd.DataFrame(dict(ra=ra[ok], dec=dec[ok]))
-    d["cell"] = sky_cell(d.ra.to_numpy(), d.dec.to_numpy(), r0, d0)
+    ra, dec = ra[ok], dec[ok]
+
+    def cut(cra, cdec, radius):
+        nonlocal ra, dec
+        if len(cra) and len(ra):
+            keep = cKDTree(xyz(cra, cdec)).query(xyz(ra, dec))[0] > chord(radius)
+            ra, dec = ra[keep], dec[keep]
+
+    cut(des.RA, des.DEC, BLANK_EXCL)
+    cut(gaia.ra_ep, gaia.dec_ep, BLANK_EXCL)
+    cut(gaia.ra, gaia.dec, BLANK_EXCL)
+    cut(ls.RA, ls.DEC, BLANK_EXCL)
+    # extended sources: stay more than 3 half-light radii away
+    size = np.minimum(3.0 * np.nan_to_num(ls.SHAPE_R.to_numpy(float)), 180.0)
+    for k in np.flatnonzero(size > BLANK_EXCL):
+        keep = sep_deg(ra, dec, ls.RA.iat[k], ls.DEC.iat[k]) * 3600 > size[k]
+        ra, dec = ra[keep], dec[keep]
+    cut(sn.ra, sn.dec, BLANK_TARGET_EXCL)
+    cut(stars.ra, stars.dec, BLANK_TARGET_EXCL)
+    gmag = gaia.phot_g_mean_mag.to_numpy(float)
+    for limit, radius in BRIGHT:
+        cut(gaia.ra_ep[gmag < limit], gaia.dec_ep[gmag < limit], radius)
+    for k in np.flatnonzero(gmag < BLEED_G):           # bleed trails run along RA (CCD columns)
+        dra = (ra - gaia.ra_ep.iat[k]) * np.cos(np.radians(dec)) * 3600
+        ddec = (dec - gaia.dec_ep.iat[k]) * 3600
+        keep = ~((np.abs(dra) < BLEED_LENGTH) & (np.abs(ddec) < BLEED_HALF_WIDTH))
+        ra, dec = ra[keep], dec[keep]
+    d = pd.DataFrame(dict(ra=ra, dec=dec))
+    d["cell"] = assign_ccd(d.ra, d.dec, ccds)
+    d = d[d.cell > 0].reset_index(drop=True)
     s = d.loc[spread_pick(d, N_BLANK, {}, rng)].sort_values(["dec", "ra"]).reset_index(drop=True)
-    return pd.DataFrame(dict(name=[f"BLANK_{f}_{n}" for n in range(1, len(s) + 1)],
-                             ra=np.round(s.ra, 7), dec=np.round(s.dec, 7), kind="blank", field=f))
+    s["ra"], s["dec"] = np.round(s.ra, 7), np.round(s.dec, 7)
+
+    def mag(flux):
+        flux = np.asarray(flux, float)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.where(flux > 0, 22.5 - 2.5 * np.log10(flux), np.nan)
+
+    near = []
+    for label, cra, cdec, m, band in (
+            ("LS_DR11", ls.RA, ls.DEC, mag(ls.FLUX_R), "LS r"),
+            ("DES_Y6_FGCM", des.RA, des.DEC, np.where(des.MAG_STD_R.between(0.01, 40), des.MAG_STD_R, np.nan),
+             "DES r"),
+            ("Gaia_DR4", gaia.ra_ep, gaia.dec_ep, gaia.phot_g_mean_mag.to_numpy(float), "Gaia G")):
+        dist, i = cKDTree(xyz(cra, cdec)).query(xyz(s.ra, s.dec))
+        near.append(pd.DataFrame(dict(nearest_sep_arcsec=np.round(np.degrees(2 * np.arcsin(dist / 2)) * 3600, 2),
+                                      nearest_mag=np.round(np.asarray(m)[i], 3), nearest_mag_band=band,
+                                      nearest_catalog=label, row=np.arange(len(s)))))
+    near = pd.concat(near, ignore_index=True)
+    near = near.loc[near.groupby("row").nearest_sep_arcsec.idxmin()].sort_values("row").drop(columns="row")
+    out = pd.DataFrame(dict(name=[f"BLANK_{f}_{n}" for n in range(1000, 1000 + len(s))],
+                            ra=s.ra, dec=s.dec, kind="blank", field=f))
+    out = pd.concat([out, near.reset_index(drop=True)], axis=1)
+    out["ccdnum_ref"] = s.cell
+    bright = {lim: int(((gmag < lim) & (sep_deg(gaia.ra_ep.to_numpy(), gaia.dec_ep.to_numpy(), r0, d0)
+                                       <= SRC_RADIUS)).sum()) for lim in (16, 13, 10, 8, 6)}
+    info = dict(n_ls=len(ls), survivors=len(d), bright=bright,
+                brightest=float(np.nanmin(gmag[sep_deg(gaia.ra_ep.to_numpy(), gaia.dec_ep.to_numpy(), r0, d0)
+                                               <= CAT_RADIUS])))
+    return out, info
 
 
 def main():
@@ -387,15 +575,18 @@ def main():
     sn, snstats = build_sn(centres)
     sn.to_csv(f"{OUT}/targets_sn.csv", index=False)
 
-    stars, blanks, pool = [], [], {}
+    stars, blanks, pool, pops, info, refs = [], [], {}, {}, {}, {}
     for f in FIELDS:
-        des, gaia = load_catalogues(centres, f)
-        s, npool, bins = build_stars(centres, f, des, gaia, rng)
-        stars.append(s)
-        pool[f] = (len(des), len(gaia), npool, bins)
-        blanks.append(build_blanks(centres, f, des, gaia, sn[sn.field == f], rng))
+        des, gaia, ls = load_catalogues(centres, f)
+        refs[f], ccds = ccd_footprints(exp, centres, f)
+        st, npool, counts = build_stars(centres, f, des, gaia, sn, ccds, rng)
+        st["default_use"] = True
+        stars.append(st)
+        pool[f] = (len(des), len(gaia), npool, counts, len(ccds), [c[6] for c in ccds])
+        pops[f] = separation_population(centres, f, des, gaia)
+        bl, info[f] = build_blanks(centres, f, des, gaia, ls, sn, st, ccds, rng)
+        blanks.append(bl)
     stars, blanks = pd.concat(stars), pd.concat(blanks)
-    stars["default_use"] = stars.gaia_variable_flag.astype(str) != "VARIABLE"
     stars.to_csv(f"{OUT}/targets_star.csv", index=False)
     blanks.to_csv(f"{OUT}/targets_blank.csv", index=False)
 
@@ -404,7 +595,7 @@ def main():
          f"Built {dt.date.today()} by build_lists.py (seed {SEED}).", "",
          "INPUTS", f"  science inventory : {INV}", f"  template inventory: {INV_T}",
          f"  archive metadata  : {ARCH}", f"  DES-SN5YR HEAD    : {HEAD}", f"  identifier list   : {CIDS}",
-         f"  standards         : {DESCAT}", f"  Gaia DR4          : {GAIA}",
+         f"  standards         : {DESCAT}", f"  Gaia DR4          : {GAIA}", f"  LS DR11           : {LSCAT}",
          "  The templates/inventory/local_exposures.csv copy (Nov 28) is equal row for row to the science",
          "  inventory used (same values; the rerun copy was chosen).", "",
          "FIELD CENTRES (median pointing of science-inventory exposures with object naming SN-<field>)"]
@@ -456,16 +647,30 @@ def main():
           f"{snstats['n_no_pilot_label']}",
           f"  breakdown: {snstats['other_label']}",
           f"  label strings over all HEAD objects: {snstats['all_labels']}"]
-    L += ["", "targets_star / targets_blank per field"]
+    L += ["", "targets_star / targets_blank per field",
+          "  The first lists are kept as targets_star_v1.csv and targets_blank_v1.csv (superseded: star positions",
+          "  were the FGCM catalogue positions; blanks ignored faint galaxies and bright-star artefacts)."]
     for f in FIELDS:
-        s = stars[stars.field == f]
-        h = np.histogram(s.mag_r, MAG_EDGES)[0]
-        nd, ng, npool, bins = pool[f]
-        L.append(f"  {f}: stars {len(s)} (pool {npool} isolated candidates; DES Y6 rows in {CAT_RADIUS} deg cone "
-                 f"{nd}, Gaia {ng}); Gaia match {s.gaia_source_id.notna().sum()}; with proper motion "
-                 f"{s.pmra.notna().sum()}; default_use {s.default_use.sum()}; blanks {(blanks.field == f).sum()}")
-        L.append("      r histogram " + ", ".join(f"{a:.1f}-{a + 0.5:.1f}:{n}" for a, n in zip(MAG_EDGES[:-1], h)))
-        L.append(f"      gaia_variable_flag: {s.gaia_variable_flag.value_counts(dropna=False).to_dict()}")
+        st, bl = stars[stars.field == f], blanks[blanks.field == f]
+        h = np.histogram(st.mag_r, MAG_EDGES)[0]
+        nd, ng, npool, counts, nccd, _ = pool[f]
+        per = st.ccdnum_ref.value_counts()
+        per_b = bl.ccdnum_ref.value_counts()
+        L.append(f"  {f}: stars {len(st)} (pool {npool}), blanks {len(bl)}; reference exposure {refs[f]} "
+                 f"({nccd} CCDs used); stars per CCD {per.min()}-{per.max()} on {len(per)} CCDs; "
+                 f"blanks per CCD {per_b.min()}-{per_b.max()} on {len(per_b)} CCDs")
+        L.append("      star r histogram  " + ", ".join(f"{a:.1f}-{a + 0.5:.1f}:{n}" for a, n in zip(MAG_EDGES[:-1], h)))
+        L.append("      candidates per bin " + ", ".join(f"{a:.1f}-{a + 0.5:.1f}:{n}" for a, n in zip(MAG_EDGES[:-1], counts)))
+        L.append(f"      selected stars: Gaia-FGCM sep median {st.gaia_fgcm_sep_arcsec.median():.3f}, "
+                 f">0.1: {(st.gaia_fgcm_sep_arcsec > 0.1).sum()}, >0.2: {(st.gaia_fgcm_sep_arcsec > 0.2).sum()} arcsec; "
+                 f"gaia_variable_flag {st.gaia_variable_flag.value_counts(dropna=False).to_dict()}")
+        i = info[f]
+        L.append(f"      LS DR11 rows in cone {i['n_ls']}; blank trial points surviving all cuts {i['survivors']}; "
+                 f"nearest-source separation of blanks min {bl.nearest_sep_arcsec.min():.1f} / "
+                 f"median {bl.nearest_sep_arcsec.median():.1f} arcsec")
+        L.append(f"      Gaia stars within {SRC_RADIUS} deg brighter than G: {i['bright']}; brightest in the "
+                 f"{CAT_RADIUS} deg cone G = {i['brightest']:.2f}")
+    L += [""] + separation_report(pops)
     L += ["", "SELECTIONS",
           f"  Exposures: proposal {PROPID}, band griz, caldat in range, pointing within {EXP_RADIUS} deg of S1 or C3",
           "  centre; ooi image and ood mask both exist with non-zero size. Union of science inventory, template",
@@ -477,28 +682,44 @@ def main():
           "  nearest_des_field = nearest of the ten centres, in_overlap = it differs from field; des_field_label =",
           "  distinct PHOT FIELD values of the object (sliced by HEAD PTROBS_MIN/MAX, joined with +).",
           "  default_use (exposures): object is a DES supernova hex of the row's field and path_origin is not",
-          "  other_processing_version_on_disk. default_use (stars): Gaia DR4 phot_variable_flag != VARIABLE.",
-          "  Stars: DES Y6 FGCM v3.3.1 columns FGCM_ID, RA, DEC, FLAG in {0,16}, NGOOD_GRIZ > 2,",
-          "  MAGERR_STD_GIZ <= 0.05, MAGERR_STD_R <= 0.03, 17.0 <= MAG_STD_R < 21.5;",
-          f"  within {SRC_RADIUS} deg of centre; no other DES Y6 standard and no Gaia DR4 source within",
-          f"  {ISOLATION} arcsec other than the star's own counterpart (<= 1 arcsec). Equal quota per 0.5 mag bin in r,",
-          "  spread over 36 equal-area cells (3 annuli x 12 sectors). Gaia columns: ra, dec, ref_epoch, pmra,",
-          "  pmdec, phot_g_mean_mag, phot_variable_flag (mas/yr, pmra includes cos dec).",
-          f"  Blanks: random within {SRC_RADIUS} deg; > {BLANK_EXCL} arcsec from DES Y6 standards (any flag), Gaia DR4",
-          "  and pilot-field DES-SN5YR positions; > 60 arcsec from Gaia G < 13.", "",
+          "  other_processing_version_on_disk. default_use (stars): all True (variables are already removed).",
+          "  Stars: DES Y6 FGCM v3.3.1, FLAG in {0,16}, NGOOD_GRIZ > 2, MAGERR_STD_GIZ <= 0.05, MAGERR_STD_R <= 0.03,",
+          f"  17.0 <= MAG_STD_R < 21.5, within {SRC_RADIUS} deg of centre. Gaia DR4 counterpart within 1 arcsec (Gaia at",
+          f"  epoch {EPOCH}) with pmra and pmdec, astrometric_params 31 or 95 (5/6-parameter), ruwe < 1.4,",
+          f"  ipd_frac_multi_peak <= 2, visibility_periods_used >= 10, total pm <= {PM_MAX} mas/yr, phot_variable_flag",
+          "  not VARIABLE or POSSIBLE. Isolation: no other Gaia or FGCM source within 8 arcsec, none brighter within",
+          "  15 arcsec (Gaia G against G, FGCM r against r). At least 15 arcsec from every targets_sn.csv position.",
+          "  ra, dec = Gaia position propagated to the epoch;",
+          "  fgcm_ra, fgcm_dec = catalogue position. Magnitude: equal share per 0.5 mag bin in r, short bins give all",
+          f"  they have and the others take up the deficit. Spread: least-filled CCD first, on silicon > {EDGE_ARCSEC} arcsec",
+          f"  from an edge in one reference exposure per field, CCDs {DEAD_CCDS} excluded.",
+          f"  Blanks: random within {SRC_RADIUS} deg, same CCD spreading; > {BLANK_EXCL} arcsec from every DES Y6 FGCM, Gaia DR4",
+          "  and LS DR11 source (all types); > 3 SHAPE_R (capped 180 arcsec) from extended LS sources;",
+          f"  > {BLANK_TARGET_EXCL} arcsec from SN targets and new stars; Gaia G < 16/13/10/8 excluded to "
+          "30/60/120/300 arcsec;",
+          f"  and a strip +-{BLEED_HALF_WIDTH} arcsec in Dec, +-{BLEED_LENGTH} arcsec in RA about G < {BLEED_G} stars "
+          "(bleed trails along CCD columns).",
+          "  nearest_* columns: closest catalogued source in the three catalogues (magnitude band given; blank if none).",
+          "",
           "CAVEATS",
-          "  - Blank positions are NOT guaranteed empty: faint galaxies, faint stars and image artefacts are not",
-          "    excluded by DES Y6 standards or Gaia. DES Y6 Gold was not consulted.",
-          "  - Star isolation is likewise blind to galaxies and to sources fainter than Gaia/FGCM.",
-          "  - No star rows are removed for variability (see default_use) or parallax. Catalogue RA/Dec are FGCM",
-          "    positions; apply Gaia proper motion from gaia_ref_epoch where needed. A 1 arcsec match without",
-          "    epoch propagation means very high proper motion stars may lack a Gaia match.",
-          "  - Targets are spread over a disc; chip gaps and dead CCDs mean not every target is on silicon",
-          "    in every exposure.",
+          "  - Blanks avoid catalogued sources only. Sources below the LS DR11 limit, ghosts, satellite trails,",
+          "    cosmic rays, crosstalk and bad columns are not excluded; no image or mask pixel was inspected.",
+          "  - Blanks are in unusually empty sky (few percent of the area passes), so they under-sample the typical",
+          "    background of a supernova position (faint-neighbour and host light). LS DR11 may include DECam data",
+          "    from the same exposures being fitted.",
+          "  - Magnitude and isolation cuts use catalogues; unresolved companions can remain.",
+          "  - Stars are limited to the Gaia magnitude limit and to clean astrometry; the faint bins thin out.",
+          "  - Stars are not filtered on parallax. Offsets below about 0.01 arcsec from the propagation to a single",
+          "    epoch remain (pm <= 10 mas/yr over +-2.5 yr is at most 25 mas, 0.1 px; parallax ignored).",
+          "  - The separation statistics use Gaia at 2015.9, not at each star's FGCM epoch; sources without a Gaia",
+          "    proper motion stay at 2017.5.",
+          "  - CCD footprints come from one exposure per field: dithers and dead amplifiers mean not every target is",
+          "    on silicon in every exposure. The dead-CCD list is from prior knowledge of DECam, not from the data.",
+          "  - fakes/, targets_real.csv and targets_all.csv built from the earlier lists need rebuilding.",
           "  - MJD in mjd_or_caldat_note is parsed from the file name timestamp (UTC), not read from headers.",
           "  - exposures.csv includes all 2012B-0001 pointings in the radius, including non-SN ones (C26202/HST",
-          "    standard field, wide survey) and short exposures; filter on the 'object' column if unwanted.",
-          "  - File existence and size checked only; no checksum and no FITS read.",
+          "    standard field, wide survey) and short exposures; filter on default_use or 'object'.",
+          "  - File existence and size checked only; no checksum. Pixel data were not read.",
           "  - 'Missing' is relative to the archive metadata snapshot of 2026-12-14."]
     open(f"{OUT}/README_lists.txt", "w").write("\n".join(L) + "\n")
     print("\n".join(L))

@@ -1,0 +1,62 @@
+# Scan variant of campari/decam/decam_config.yaml as of snapshot campari-6892812d: grid_options.spacing = 0.75 px.
+# For the grid-spacing scan on injected fakes and blank sky; nothing else differs from that snapshot's config.
+# campari configuration for DECam stamp bundles (campari.decam.runner).
+#
+# STARTING POINTS, NOT TUNED: cutout_size, grid_options.spacing, subsize and cutoff are first guesses for DECam
+# seeing. Tune them on injected fakes, never on real supernovae.
+#
+# Grid spacing: whole-pixel spacings put every grid point at the same sub-pixel phase in an image, so the Lanczos-3
+# interpolation errors of the package's PSF renderer add coherently. In simulations with a compact host the flux
+# residuals are 0.33 sigma rms at 1.0 and 2.0 px, against 0.03 to 0.06 at 0.75 and 1.5 px. The final value is to be
+# confirmed on injected fakes in real images.
+
+photometry:
+  campari:
+    pixel_scale: 0.263   # arcsec/pixel
+    cutout_size: 33      # starting point, see above. Native pixels, odd
+    initial_flux_guess: 0
+    fetch_SED: false
+    use_roman: false
+    weighting: true
+    make_initial_guess: true
+    method: lsqr
+    solver: block        # "dense" builds the full design matrix: small problems only
+    # Both change supernova fluxes on fine grids. Set them on injected fakes in real images.
+    solver_options:
+      rcond: null        # relative eigenvalue cut of the scene solution. null is the solver's own, about 1e-12
+      smoothness: 0.0    # curvature penalty on the scene, 1 / (flux at zeropoint 31.4 per px^4)^2. 0 is none
+    pixel: false
+    subtract_background_method: fit
+    use_real_images: true
+    print_memory_usage: false
+    preplot_cutouts: false
+    postplot_cutouts: false
+    save_memory_file_name: "None"
+
+    psf:
+      galaxy_class: PSFExGridPSF
+      transient_class: PSFExGridPSF
+      galaxy_kwargs: []
+      transient_kwargs: []
+
+    grid_options:
+      type: regular
+      percentiles: []
+      spacing: 0.75       # see above. Native pixels
+      subsize: 33        # starting point, see above. Grid width in pixels: reaches 2.5 px past the cutoff radius
+      turn_grid_off: false
+      gaussian_var: -1   # Gaussian weighting off
+      cutoff: 13         # starting point, see above. Radius in pixels
+      error_floor: null
+
+    decam:
+      # Only for bundles that do not record how their zeropoints were measured. Otherwise the bundle's own stamp mode
+      # and DQ rule are used, and grid_options.cutoff must equal its fit radius.
+      # stamp_mode null means the package default (DEFAULT_PHOT_STAMP).
+      stamp_mode: null
+      ignored_dq_codes: [7]   # every other nonzero CP code makes a pixel bad
+
+  campari_io:
+    # campari.plotting reads debug_dir on import. Nothing is written there unless a debug plot is asked for.
+    debug_dir: "."
+    output_dir: "."
