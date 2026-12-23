@@ -2,7 +2,8 @@
 
     python -m campari.decam.fit_batch --bundles <dir> --windows <table> [<table> ...] --out-dir <dir>
         [--fit-position none|band|joint] [--fake-truth <shards>/fakes] [--names-file f] [--bands griz]
-        [--config yaml] [--workers N] [--overwrite] [--reject] [--validate-position-error SIGMA_PX]
+        [--config yaml] [--workers N] [--overwrite] [--reject] [--error-model]
+        [--validate-position-error SIGMA_PX]
 
 Windows of real targets come from campari.decam.windows, those of injected fakes from the fake plan. A name may be in
 one table only.
@@ -291,7 +292,7 @@ def _fit_group(stampset, name, bands, window, out_dir, job):
             _write_atomic(table_path, lambda tmp: save_table(fit.table, tmp))
             if fit.flux_cov is not None:
                 _write_atomic(cov_path, lambda tmp: save_covariance(fit.table, fit.flux_cov, tmp,
-                                                                    fit.flux_cov_position))
+                                                                    fit.flux_cov_position, fit.flux_cov_total))
             # Fitted parameters: the well-determined scene directions, and a sky and a flux per image.
             diagnostics = fit.model.solver_diagnostics or {}
             n_scene = diagnostics.get("rank", len(fit.model.ra_grid))
@@ -402,7 +403,7 @@ def _run_pool(tasks, job, workers):
 
 def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, overrides=None, workers=1,
               overwrite=False, min_epochs=10, min_anchor_epochs=5, min_star_epochs=1, write_summary=True,
-              progress=None, fake_truth=None, fit_position="none", reject=None,
+              progress=None, fake_truth=None, fit_position="none", reject=None, error_model=None,
               validate_position_error_px=0.0, validate_position_seed=0):
     """Fit all bands of many targets. See the module docstring for the files written.
 
@@ -426,6 +427,8 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
     fit_position : "none" to fit fluxes at the bundle's position, "band" to fit a position in each band, "joint" to fit
         one position to all bands of a target; see campari.decam.position
     reject : True or False to switch the rejection of bad pixels and epochs on or off; None to leave it to the config
+    error_model : True or False to switch the added error terms of campari.decam.errors on or off; None to leave it to
+        the config
     validate_position_error_px : FOR VALIDATION ONLY. Gaussian error per axis, in pixels, added to the input position of
         every target. Depends only on the target's name and validate_position_seed.
 
@@ -448,6 +451,8 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
     overrides = dict(overrides or {})
     if reject is not None:
         overrides["photometry.campari.decam.reject.enabled"] = bool(reject)
+    if error_model is not None:
+        overrides["photometry.campari.decam.error_model.enabled"] = bool(error_model)
     if not (np.isfinite(validate_position_error_px) and validate_position_error_px >= 0):
         raise ValueError("validate_position_error_px must be 0 or positive")
     validation = {"validate_position_error_px": float(validate_position_error_px),
@@ -516,6 +521,8 @@ def main(argv=None):
                         help="fit the position of the target: not at all, in each band, or jointly over bands")
     parser.add_argument("--reject", action=argparse.BooleanOptionalAction, default=None,
                         help="reject bad pixels and epochs from the residuals of the fit; default as in the config")
+    parser.add_argument("--error-model", action=argparse.BooleanOptionalAction, default=None,
+                        help="add the host and scene errors of campari.decam.errors; default as in the config")
     parser.add_argument("--validate-position-error", type=float, default=0.0, metavar="SIGMA_PX",
                         help="VALIDATION ONLY: add a random error of this size per axis to every input position")
     parser.add_argument("--validate-position-seed", type=int, default=0)
@@ -536,6 +543,7 @@ def main(argv=None):
                         workers=args.workers, overwrite=args.overwrite, min_epochs=args.min_epochs,
                         min_anchor_epochs=args.min_anchor_epochs, min_star_epochs=args.min_star_epochs,
                         fake_truth=args.fake_truth, fit_position=args.fit_position, reject=args.reject,
+                        error_model=args.error_model,
                         validate_position_error_px=args.validate_position_error,
                         validate_position_seed=args.validate_position_seed,
                         progress=lambda line: print(line, flush=True))

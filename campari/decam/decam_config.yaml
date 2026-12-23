@@ -72,6 +72,24 @@ photometry:
         max_core_loss: 0.2
         max_epoch_fraction: 0.3
         max_touched_fraction: 0.5
+      # Errors beyond the epoch's own sky and photon noise, see campari/decam/errors.py. Off until validated on the full
+      # set of fakes.
+      error_model:
+        enabled: false
+        # Registration error per axis in pixels: median over targets, and scatter between them (of its logarithm). Each
+        # target's own epochs without supernova then decide.
+        registration_px: {g: 0.053, r: 0.025, i: 0.025, z: 0.025}
+        registration_spread: 0.39
+        host_scale: 0.003        # error of an epoch's flux scale at the target, applied to the host light
+        host_scale_days: 15      # epochs this close share that error (correlation exp(-dt / days))
+        scene: true
+        # Epoch-to-epoch repeatability floor of stars, to add to the flux errors, e.g. {g: 6, r: 6, i: 6, z: 6}.
+        # null is off
+        flux_floor_mmag: null
+        provenance: >-
+          Epochs outside the fit windows of 246 fake object-bands (host 19 to 25 mag/arcsec^2) of the smoke_fakes run,
+          2026-12-23. Fake fluxes were not used. riz 0.0252 +- 0.0010 px from 231 object-bands, g from 15 only,
+          host_scale 0.0031 +- 0.0004.
 
   campari_io:
     # campari.plotting reads debug_dir on import. Nothing is written there unless a debug plot is asked for.

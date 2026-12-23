@@ -192,7 +192,8 @@ def read_fits(fits_dir, targets, bands=BANDS):
                 cov_path = fits_dir / f"{base}_cov.npz"
                 if cov_path.exists():
                     with np.load(cov_path) as f:
-                        covariances[(name, band)] = {k: f[k] for k in ("flux_cov", "expnum", "ccdnum")}
+                        covariances[(name, band)] = {k: f[k] for k in ("flux_cov", "flux_cov_total", "expnum",
+                                                                       "ccdnum") if k in f.files}
             status.append((name, kind, band, state, message))
     records = (pd.concat(frames, ignore_index=True) if frames
                else pd.DataFrame(columns=["name", "kind", *FIT_COLUMNS]))
@@ -1081,6 +1082,10 @@ def gate_zero_flux(records, covariances=None, n_boot=200, seed=0):
 def object_covariance(part, covariances, name, band, variance_extra):
     """Covariance of the fluxes of the given epochs: fit covariance plus the independent source and host terms.
 
+    For fits with the error model on (flux_cov_total in the covariance file) the elements off the diagonal are those of
+    that matrix, with the errors that epochs share, and variance_extra must contain the added terms, as it does when
+    it is computed from FLUXCALERR.
+
     part must have EXPNUM, CCDNUM and FLUXERR_FIT. Returns (matrix, True), or a diagonal matrix and False when
     there is no covariance for every row.
     """
@@ -1089,8 +1094,13 @@ def object_covariance(part, covariances, name, band, variance_extra):
         row_of = {(int(e), int(c)): i for i, (e, c) in enumerate(zip(saved["expnum"], saved["ccdnum"]))}
         index = [row_of.get((int(e), int(c))) for e, c in zip(part["EXPNUM"], part["CCDNUM"])]
         if all(i is not None for i in index):
-            matrix = np.array(saved["flux_cov"], float)[np.ix_(index, index)]
-            matrix = matrix + np.diag(variance_extra)
+            if "flux_cov_total" in saved:
+                matrix = np.array(saved["flux_cov_total"], float)[np.ix_(index, index)]
+                own = part["FLUXERR_FIT"].to_numpy(float) ** 2 + variance_extra
+                matrix[np.diag_indices_from(matrix)] = np.where(np.isfinite(np.diag(matrix)), own, np.inf)
+            else:
+                matrix = np.array(saved["flux_cov"], float)[np.ix_(index, index)]
+                matrix = matrix + np.diag(variance_extra)
             if np.all(np.isfinite(matrix)):
                 return matrix, True
     return np.diag(part["FLUXERR_FIT"].to_numpy(float) ** 2 + variance_extra), False

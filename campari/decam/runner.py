@@ -22,6 +22,9 @@ False for epochs rejected as a whole; REJECT, the bits saying why; and N_BAD, th
 Rejected epochs keep the flux, FLUXERR_FIT, CHI2 and NPIX of the last fit they took part in, for inspection only: their
 FLUXCALERR is NaN. Always select on USED.
 
+The error model (photometry.campari.decam.error_model, see campari.decam.errors) adds FLUXERR_REG, FLUXERR_SCALE,
+FLUXERR_SCENE and optionally FLUXERR_FLOOR to FLUXCALERR, and keeps the value without them in FLUXCALERR_RAW.
+
 Both photon-noise terms are the noise that a PSF fit with uniform weights picks up from a per-pixel variance v:
 sum(PSF^2 v) / sum(PSF^2)^2. For the host this is exactly the Brout et al. expression. For the source it is
 flux * sum(PSF^3) / sum(PSF^2)^2, about 4/3 of the bare photon count for a Gaussian PSF; the paper does not
@@ -48,6 +51,7 @@ from decam_cosmology.calibration.psf import DEFAULT_PHOT_STAMP, LANCZOS_A, parse
 from snappl.config import Config
 from snappl.logger import SNLogger
 
+from campari.decam import errors
 from campari.decam import position as positions
 from campari.decam import reject as rejects
 from campari.decam.bundle import read_stampset
@@ -74,6 +78,8 @@ class BundleFit:
         included in flux_cov. flux_cov - flux_cov_position is the covariance at a fixed position.
     rejection : campari.decam.reject.Rejection, or None if rejection was off. Fluxes of rejected epochs have infinite
         variance and no covariance with others in flux_cov.
+    flux_cov_total : covariance with all errors, whose diagonal is FLUXCALERR^2; None unless the error model
+        (campari.decam.errors) is on
     """
 
     table: pd.DataFrame
@@ -83,6 +89,7 @@ class BundleFit:
     position: positions.PositionFit | None = None
     flux_cov_position: np.ndarray | None = None
     rejection: rejects.Rejection | None = None
+    flux_cov_total: np.ndarray | None = None
 
 
 @contextlib.contextmanager
@@ -346,18 +353,27 @@ def _bundle_fit(sub, dropped, model, opt, position=None, position_cov=None, reje
     """BundleFit from campari's model. position_cov is what the fitted position adds to the covariance of its fluxes."""
     if position is not None and position_cov is None:
         position_cov = np.zeros((0 if model.flux is None else len(model.flux),) * 2)
+    error_model = errors.ErrorModel.from_config((opt.get("decam") or {}).get("error_model"))
     table, cov, extra = _build_table(sub, model, int(opt["cutout_size"]),
                                      background_fitted=opt["subtract_background_method"] == "fit",
-                                     position_cov=position_cov, rejection=rejection, initial_weights=initial_weights)
+                                     position_cov=position_cov, rejection=rejection, initial_weights=initial_weights,
+                                     host_columns=error_model.enabled)
+    total = None
+    if error_model.enabled:
+        if cov is None:
+            raise ValueError("The error model needs the flux covariance, i.e. photometry.campari.solver: block")
+        table, total = errors.add_model_errors(table, cov, error_model, extra)
     return BundleFit(table=table, flux_cov=cov, dropped=dropped, model=model, position=position,
-                     flux_cov_position=extra, rejection=rejection)
+                     flux_cov_position=extra, rejection=rejection, flux_cov_total=total)
 
 
-def _build_table(sub, model, size, background_fitted, position_cov=None, rejection=None, initial_weights=None):
+def _build_table(sub, model, size, background_fitted, position_cov=None, rejection=None, initial_weights=None,
+                 host_columns=False):
     """(per-epoch table, SN-flux covariance, its part from the position fit), all on the FLUXCAL scale.
 
     position_cov : covariance added by the uncertainty of the fitted position, in the model's units; None if the
         position was not to be fitted
+    host_columns : add what the error model needs, for all epochs: see campari.decam.errors.add_model_errors
     """
     epochs = {(str(e["expnum"]), int(e["ccdnum"])): e for e in sub.epochs}
     cutouts = model.cutout_image_list
@@ -401,9 +417,24 @@ def _build_table(sub, model, size, background_fitted, position_cov=None, rejecti
         # Unit-flux PSF of the target, on the pixels used in the fit.
         xt, yt = im.get_wcs().world_to_pixel(model.diaobj.ra, model.diaobj.dec)
         psf = PSFExGridPSF(stamp_size=size, image=im, _called_from_get_psf_object=True)
-        psf = psf.get_stamp(x=xt, y=yt, x0=size // 2, y0=size // 2)[good]
+        stamp = psf.get_stamp(x=xt, y=yt, x0=size // 2, y0=size // 2)
+        psf = stamp[good]
         psf2 = np.sum(psf ** 2)
         row["PSF_FRAC"] = float(psf.sum())  # fraction of the PSF flux on usable pixels
+
+        if host_columns:
+            host_image = (static[i] - sky[i]) * to_fluxcal
+            light = errors.host_projections(host_image, stamp, good, float(e["psf_fwhm"]))
+            contrast = np.sum((psf - (psf.mean() if background_fitted else 0.0)) ** 2) if good.any() else 0.0
+            left = (images[i] - models[i])[good] * to_fluxcal
+            photons = max(np.sum(host_image[good] * psf ** 2), 0.0) * to_fluxcal * adu_to_common / float(e["gain"])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                row |= {"PSF_SKYERR": np.median(im.noise[good]) * to_fluxcal / np.sqrt(contrast) if good.any()
+                        else np.nan, "HOST_FLUX": light["host"],
+                        "HOST_GRAD": np.hypot(light["grad_x"], light["grad_y"]),
+                        "HOST_PHOTERR": np.sqrt(photons) / psf2,
+                        "DARK_FLUX": np.nan if row["IN_WINDOW"] else
+                        np.sum((psf - (psf.mean() if background_fitted else 0.0)) * left) / contrast}
 
         flux = fit_err = src_err = host_err = np.nan
         row["FLUX_FLAG"] = 0
@@ -488,10 +519,11 @@ def save_table(table, path):
     return path
 
 
-def save_covariance(table, flux_cov, path, flux_cov_position=None):
+def save_covariance(table, flux_cov, path, flux_cov_position=None, flux_cov_total=None):
     """Write the SN-flux covariance as npz, with the EXPNUM, CCDNUM and MJD that label its rows.
 
-    If the position was fitted, flux_cov includes its uncertainty, and the file also holds that part alone.
+    If the position was fitted, flux_cov includes its uncertainty, and the file also holds that part alone. With the
+    error model on, flux_cov_total is the covariance with all errors, and flux_cov the same as without the model.
     """
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -499,6 +531,8 @@ def save_covariance(table, flux_cov, path, flux_cov_position=None):
     if np.shape(flux_cov) != (len(rows), len(rows)):
         raise ValueError(f"Covariance shape {np.shape(flux_cov)} does not match {len(rows)} supernova epochs")
     extra = {} if flux_cov_position is None else {"flux_cov_position": flux_cov_position}
+    if flux_cov_total is not None:
+        extra["flux_cov_total"] = flux_cov_total
     np.savez(path, flux_cov=flux_cov, **extra, expnum=rows["EXPNUM"], ccdnum=rows["CCDNUM"], mjd=rows["MJD"],
              zeropoint=FLUXCAL_ZP)
     return path
