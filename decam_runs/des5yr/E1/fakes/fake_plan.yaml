@@ -1,0 +1,8 @@
+# Fake plan of DES-SN E1: the settings of the pilot's v2 plan (pilot_s1_c3/v2/fakes/fake_plan.yaml),
+# numbers per field. Seed 20261403. Written by decam_runs/des5yr/build_lists.py, which runs
+#   python -m campari.decam.fakes --exposures <field>/exposures_default.csv.gz --avoid <field>/targets_real.csv \
+#       --out-dir <field>/fakes --seed 20261403 --settings <field>/fakes/fake_plan.yaml
+n_host: 1200
+n_blank: 500
+n_gradient: 600
+blank_radius: 10.0

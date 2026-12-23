@@ -1,0 +1,2 @@
+expnum,band,caldat,propid,field,image_path,dq_path,exptime,mjd_or_caldat_note,object,path_origin,reason
+475492,g,2015-09-15,2012B-0001,E1,,/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/misc/download/COSMOLOGY/SCIENCE/2015-09-15/HP169334941/DECam-g/61120cc0802961968357604839468a9b_c4d_150916_014330_ood_g_v1.fits.fz,10.0,mjd_from_filename=57281.07188,DES supernova hex SN-E1 tiling 20,archive_listed+disk_glob,"archive-listed, not in either inventory, not on disk: image (archive rows: image=1, dqmask=1)"
