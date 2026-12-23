@@ -272,6 +272,9 @@ def colour_figure(bench, arrays, keep, cut, names, path, header, n_boot):
 
 
 def load_breakdown_module():
+    if not BREAKDOWN_SCRIPT.is_file():
+        raise FileNotFoundError(f"The published breakdown figure is drawn by a function in {BREAKDOWN_SCRIPT}, which "
+                                "is not there any more: point BREAKDOWN_SCRIPT at a copy of that script.")
     spec = importlib.util.spec_from_file_location("published_breakdown", BREAKDOWN_SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
