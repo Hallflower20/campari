@@ -1,0 +1,782 @@
+"""Staging: raw NOIRLab Community Pipeline exposure -> calibrated native CCDs -> one shard of stamps.
+
+For every CCD that holds a target:
+
+1. crack the CCD out of the exposure and correct the brighter-fatter effect (decam_cosmology);
+2. subtract the sky and translate the data-quality mask (decam_cosmology);
+3. detect sources (SExtractor) and register the WCS to Gaia DR4 at the exposure epoch (decam_cosmology);
+4. fit the PSF (PSFEx through decam_cosmology) on matched, isolated, unmasked stars;
+5. solve the scene-model-PSF zeropoint (campari.decam.zeropoint);
+6. cut a stamp and evaluate the PSF model at every target.
+
+Full CCD images live only in a temporary directory and are deleted CCD by CCD. The product is one shard file
+per exposure in the format of campari.decam.bundle, whose `ledger` attribute records the outcome of every CCD.
+
+Command line::
+
+    python -m campari.decam.staging --exposures exposures.csv --targets targets.csv --out-dir shards
+"""
+
+import argparse
+import dataclasses
+import hashlib
+import importlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import types
+import warnings
+from contextlib import contextmanager
+
+import numpy as np
+import pandas as pd
+
+from campari.decam import bundle
+from campari.decam import targets as tg
+from campari.decam import zeropoint as zpt
+
+STAGING_VERSION = 1      # raise when the staging algorithm changes: it enters the recipe id
+
+# FITS cards kept in the per-stamp WCS header text.
+WCS_CARDS = re.compile(r"^(NAXIS[12]?|WCSAXES|CTYPE[12]|CUNIT[12]|CRVAL[12]|CRPIX[12]|CD[12]_[12]|PC[12]_[12]|"
+                       r"CDELT[12]|PV[12]_\d+|RADESYS|EQUINOX|LONPOLE|LATPOLE)$")
+
+# SExtractor columns: positions, FLAGS, SNR_WIN, shape and FLUX_MAX feed the package's registration and zeropoint
+# rules; FLUX_APER, FLUX_RADIUS, SNR_WIN, ELONGATION and FLAGS (with the vignettes) are what PSFEx reads.
+DETECT_PARAMS = ("NUMBER", "FLAGS", "X_IMAGE", "Y_IMAGE", "XWIN_IMAGE", "YWIN_IMAGE", "SNR_WIN", "FLUX_APER",
+                 "FLUXERR_APER", "FLUX_RADIUS", "FWHM_IMAGE", "ELONGATION", "ELLIPTICITY", "FLUX_MAX",
+                 "FLUX_AUTO", "FLUXERR_AUTO")
+
+LEDGER_MAX_BYTES = 60000  # HDF5 attributes are limited to 64 KiB
+
+
+class CCDRefused(RuntimeError):
+    """A CCD fails a quality rule. Recorded in the ledger; not an error of the pipeline."""
+
+    def __init__(self, status, reason):
+        super().__init__(reason)
+        self.status = status
+
+
+@dataclasses.dataclass(frozen=True)
+class Recipe:
+    """Every setting that changes the numbers in a shard. Shards with different ids are never merged."""
+
+    stamp_size: int = 65
+    stamp_mode: str = "trunc2.5"
+    r_fit: float = 13.0
+    psf_grid_size: int = 65           # common size to which PSFEx grids are padded or trimmed
+    reference_order: str = "des-dr11-dr10-ps1"
+    gaia_release: str = "dr4"
+    gaia_g_max: float = 21.0
+    sky_back_size: int = 0            # sky mesh in pixels; 0 = the package's seeing-scaled mesh
+    excluded_detectors: tuple = ("S7",)
+    ast_rms_max_px: float = 0.10      # above this binned RMS the stamps are flagged STATUS_AST_POOR
+    core_radius_fwhm: float = 1.0     # masked pixels within this radius set STATUS_MASKED_CORE
+    psf_min_stars: int = 5
+    psf_degree2_stars: int = 60
+    psf_degree1_stars: int = 20
+    detect_thresh: float = 1.5
+    detect_minarea: int = 5
+    deblend_mincont: float = 0.005
+
+    def __post_init__(self):
+        object.__setattr__(self, "excluded_detectors", tuple(self.excluded_detectors))
+        for name in ("stamp_size", "psf_grid_size"):
+            if getattr(self, name) % 2 != 1:
+                raise ValueError(f"{name} must be odd")
+
+    @classmethod
+    def from_yaml(cls, path):
+        import yaml
+
+        doc = yaml.safe_load(pathlib.Path(path).read_text()) or {}
+        unknown = set(doc) - {f.name for f in dataclasses.fields(cls)}
+        if unknown:
+            raise ValueError(f"{path}: unknown recipe keys {sorted(unknown)}")
+        return cls(**doc)
+
+    def config(self):
+        """The package configuration, built from this recipe and not from the environment."""
+        from decam_cosmology.config import DataPaths, PipelineConfig, parse_reference_order
+
+        return PipelineConfig(paths=DataPaths.from_env(),
+                              reference_order=parse_reference_order(self.reference_order),
+                              phot_stamp=self.stamp_mode, gaia_release=self.gaia_release,
+                              excluded_detectors=frozenset(self.excluded_detectors), fpsf_backend="numpy")
+
+    def describe(self):
+        """The recipe together with the package identifiers it implies."""
+        import decam_cosmology
+        from decam_cosmology.calibration.zeropoint import floor_config_from_pipeline, floor_id
+        from decam_cosmology.pixels import brighter_fatter, masks
+        from decam_cosmology.provenance import calibration_version
+
+        cfg = self.config()
+        out = dataclasses.asdict(self)
+        out["excluded_detectors"] = sorted(self.excluded_detectors)
+        out.update(
+            staging_version=STAGING_VERSION, package=decam_cosmology.__version__,
+            calver=calibration_version(cfg), bf=brighter_fatter.BF_ID if cfg.bf_correct else "",
+            sky_cp_mask=cfg.sky_cp_mask, dq_table=cfg.dq_bitmask_table, dq_desdm_star=cfg.dq_desdm_star,
+            dq_v40=masks.V40_ID if cfg.dq_v40_code6 else "",
+            dq_refuse=masks.REFUSE_ID if cfg.cp_mask_refuse else "",
+            dq_ignored=list(zpt.IGNORED_CODES), zp_floor=floor_id(floor_config_from_pipeline(cfg)))
+        return out
+
+    @property
+    def id(self):
+        text = json.dumps(self.describe(), sort_keys=True)
+        return f"SMPSTAGE{STAGING_VERSION}_{hashlib.sha256(text.encode()).hexdigest()[:12]}"
+
+
+# ----------------------------------------------------------------------------------------------------
+# External programs
+# ----------------------------------------------------------------------------------------------------
+def find_executable(*names):
+    """Path of an external program: next to the running Python first, then on PATH."""
+    for name in names:
+        beside = pathlib.Path(sys.executable).parent / name
+        if beside.is_file() and os.access(beside, os.X_OK):
+            return str(beside)
+        found = shutil.which(name)
+        if found:
+            return found
+    raise FileNotFoundError(f"none of {names} found beside {sys.executable} or on PATH")
+
+
+def load_pysex(sfft_root):
+    """The SExtractor wrapper PY_SEx of the sfft checkout, the one the DECam pipeline runs.
+
+    decam_cosmology imports it for its sky object mask. Importing sfft itself fails in this environment (its
+    __init__ needs GPU and compiled modules), so bare stand-ins for the parent packages are registered, which
+    leaves only the wrapper and its pure-Python siblings to be loaded.
+    """
+    root = pathlib.Path(sfft_root) / "sfft"
+    for name, directory in (("sfft", root), ("sfft.utils", root / "utils"),
+                            ("sfft.utils.pyAstroMatic", root / "utils" / "pyAstroMatic")):
+        if name not in sys.modules:
+            if not directory.is_dir():
+                raise FileNotFoundError(f"{directory} (set SFFT_ROOT to an sfft checkout)")
+            module = types.ModuleType(name)
+            module.__path__ = [str(directory)]
+            sys.modules[name] = module
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True   # the checkout is read-only for us
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")    # invalid escape sequences in its docstrings
+            return importlib.import_module("sfft.utils.pyAstroMatic.PYSEx").PY_SEx
+    finally:
+        sys.dont_write_bytecode = keep
+
+
+@contextmanager
+def programs_on_path():
+    """Put the directory of SExtractor on PATH: PY_SEx calls a bare `sex`."""
+    before = os.environ.get("PATH", "")
+    os.environ["PATH"] = os.pathsep.join([str(pathlib.Path(find_executable("sex")).parent), before])
+    try:
+        yield
+    finally:
+        os.environ["PATH"] = before
+
+
+# ----------------------------------------------------------------------------------------------------
+# Steps on one CCD
+# ----------------------------------------------------------------------------------------------------
+class Timer(dict):
+    """Seconds spent in each named step."""
+
+    @contextmanager
+    def step(self, name):
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            self[name] = round(self.get(name, 0.0) + time.perf_counter() - t0, 2)
+
+
+def link_exposure(image_path, dq_path, directory):
+    """Give the raw files the plain c4d_*_ooi_* / _ood_* names, side by side, that the package expects.
+
+    The archive stores each file under its own MD5 prefix, which would keep the package from pairing image
+    and mask (and the brighter-fatter step would then run without the mask, silently).
+    """
+    image_path, dq_path = pathlib.Path(image_path), pathlib.Path(dq_path)
+    for path in (image_path, dq_path):
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    m = re.search(r"(c4d_\d{6}_\d{6}_ooi_.+)\.fits(\.fz)?$", image_path.name)
+    if not m:
+        raise ValueError(f"not an InstCal image name: {image_path.name}")
+    stem = m.group(1)
+    directory = pathlib.Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    image = directory / f"{stem}.fits.fz"
+    image.symlink_to(image_path.resolve())
+    (directory / f"{stem.replace('_ooi_', '_ood_', 1)}.fits.fz").symlink_to(dq_path.resolve())
+    return image, stem
+
+
+def find_ccds(image, targets, excluded, margin_px=60.0):
+    """CCDs of an exposure that hold targets, judged with the CP WCS.
+
+    Returns the primary header and a list of (extension index, DETPOS, CCDNUM, number of targets).
+    """
+    from astropy.io import fits
+    from decam_cosmology.pixels.sky import sanitize_cunit
+
+    found = []
+    with fits.open(image, memmap=False) as hdul:
+        primary = hdul[0].header.copy()
+        for ext in range(1, len(hdul)):
+            header = hdul[ext].header.copy()
+            detpos = str(header.get("DETPOS", "")).strip()
+            if not detpos:
+                continue
+            sanitize_cunit(header)
+            shape = (int(header["NAXIS2"]), int(header["NAXIS1"]))
+            hits = tg.targets_on_ccd(header, shape, targets, margin_px)
+            if len(hits):
+                found.append((ext, detpos, int(header.get("CCDNUM", -1)), len(hits)))
+    return primary, [c for c in found if c[1] not in excluded], [c for c in found if c[1] in excluded]
+
+
+def calibrate_pixels(image, stem, ext, detpos, work, config, recipe):
+    """Crack, correct, sky-subtract and mask one CCD with the package's functions.
+
+    Returns (pixels, sky, mask, header, mask header, sky info).
+    """
+    from astropy.io import fits
+    from decam_cosmology.pixels import masks as pm
+    from decam_cosmology.pixels import sky as ps
+
+    raw_dir = work / "cache" / stem
+    sky_dir = work / "cache" / f"{stem}.skysub"
+    raw_dir.mkdir(parents=True)
+    sky_dir.mkdir()
+    load_pysex(config.paths.sfft_root)      # sky_subtract imports it
+    ps.crack_ccd(image, raw_dir, stem, ext, config=config)
+    cracked = raw_dir / f"{stem}.{detpos}.fits"
+    with fits.open(cracked, memmap=False) as hdul:
+        raw_header = hdul[0].header.copy()
+        shape = hdul[0].data.shape
+    if config.bf_correct and not raw_header.get("BFCID"):
+        raise RuntimeError(f"{detpos}: brighter-fatter correction was not applied")
+
+    cp_mask = ps._cp_mask_for_ccd(image.parent, image, detpos, shape) if config.sky_cp_mask else None
+    skysub = sky_dir / f"{stem}.{detpos}.skysub.fits"
+    pixels, sky, info = ps.sky_subtract(cracked, output=skysub, cp_mask=cp_mask, config=config,
+                                        back_size=recipe.sky_back_size or None)
+    dq = pm.prepare_skysub_masks(image.parent, image, sky_dir, overwrite=True, environ=config.to_worker_env({}))
+    if not dq["applied"]:
+        raise CCDRefused("no_mask", dq.get("reason", "data-quality mask not usable"))
+    mask_path = pm.stage_mask_path(skysub)
+    if not os.path.isfile(mask_path):
+        raise CCDRefused("no_mask", f"the exposure mask has no extension {detpos}")
+    mask, mask_header = pm.read_stage_mask(mask_path, config=config)
+    reason = pm.refusal(mask, mask_header) if config.cp_mask_refuse else ""
+    if reason:
+        raise CCDRefused("mask_refused", reason)
+    cracked.unlink()
+    return np.asarray(pixels, np.float32), sky, mask, fits.getheader(skysub), mask_header, info, skysub
+
+
+def detect_sources(skysub, work, recipe, fwhm, sfft_root):
+    """SExtractor FITS_LDAC catalogue of the sky-subtracted CCD, with vignettes for PSFEx."""
+    from astropy.io import fits
+    from decam_cosmology.calibration.zeropoint import normalization_aperture
+
+    # Vignettes are cut before the stellar FWHM is known: leave 20 per cent of room over the sky step's value.
+    vignette = max(55, (int(np.ceil(8 * 1.2 * fwhm)) + 5) | 1) if np.isfinite(fwhm) else 107
+    _, _, path, _ = load_pysex(sfft_root).PS(
+        FITS_obj=str(skysub), SExParam=list(DETECT_PARAMS), GAIN_KEY="GAIN", SATUR_KEY="ESATUR", BACK_TYPE="MANUAL",
+        BACK_VALUE=0.0, BACK_SIZE=64, BACK_FILTERSIZE=3, BACKPHOTO_TYPE="GLOBAL",
+        DETECT_THRESH=recipe.detect_thresh, ANALYSIS_THRESH=1.5, DETECT_MINAREA=recipe.detect_minarea,
+        DEBLEND_MINCONT=recipe.deblend_mincont, PHOT_APERTURES=round(normalization_aperture(), 3),
+        VIGNET=(vignette, vignette), MDIR=str(work), VERBOSE_LEVEL=0)
+    if path is None:
+        raise RuntimeError(f"SExtractor wrote no catalogue for {skysub}")
+    with fits.open(path, memmap=False) as hdul:
+        data = hdul[2].data
+        table = {name: np.asarray(data[name]).astype(data[name].dtype.newbyteorder("="))
+                 for name in data.names if name != "VIGNET"}
+    if not len(table["NUMBER"]):
+        raise CCDRefused("no_sources", "no source detected")
+    return path, table, vignette
+
+
+def load_gaia(ra, dec, radius, mjd, config, recipe, cache):
+    """Gaia stars in a cone, at their positions on the date of the exposure."""
+    from decam_cosmology.calibration import catalogs as cat
+
+    info = cat.gaia_release_info(recipe.gaia_release)
+    stars = cat.read_cone(config.paths.calibration_root / info["relative"], cat.GAIA_DR4_COLS, ra, dec, radius,
+                          "ra", "dec", cache=cache)
+    stars = stars[cat.is_gaia_dr4_star(stars, g_max=recipe.gaia_g_max)]
+    new_ra, new_dec = cat.propagate_gaia_positions(stars["ra"], stars["dec"], stars["pmra"], stars["pmdec"],
+                                                   stars["ref_epoch"], cat.mjd_to_julian_year(mjd))
+    return pd.DataFrame({"ra": np.asarray(new_ra), "dec": np.asarray(new_dec),
+                         "g": stars["phot_g_mean_mag"].to_numpy(float)})
+
+
+def register(header, detections, gaia, mask, mask_header, config):
+    """Register the CCD to Gaia at the exposure epoch; returns the package's solution dictionary."""
+    from decam_cosmology.calibration.astrometry import register_ccd_catalog
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sol = register_ccd_catalog(
+            header, detections, gaia["ra"].to_numpy(), gaia["dec"].to_numpy(), mask=mask, mask_header=mask_header,
+            sparse_floor=config.astreg_min_stars, coarse_px=config.astreg_coarse_px,
+            rescue_codes=config.dq_star_rescue, wide_arcsec=config.astreg_wide_arcsec,
+            elong_adapt=config.astreg_elong_adapt)
+    if not sol["ok"]:
+        raise CCDRefused("astrometry_failed", f"no registration to Gaia ({len(gaia)} stars in the cone)")
+    return sol
+
+
+def pick_psf_stars(table, refs_by_survey, recipe):
+    """Rows of the detection table on which PSFEx is trained.
+
+    Isolated, unflagged, unmasked, round stars matched to any catalogue of the ladder, selected with the
+    package's own matching rule. When the standard cuts leave too few, the package's adapted cuts (S/N tiers,
+    ellipticity and FWHM limits relative to the exposure) are used.
+
+    Returns (rows, S/N limit, ellipticity limit, FWHM range, adapted).
+    """
+    from decam_cosmology.calibration import recalibrate as rc
+    from decam_cosmology.calibration.zeropoint import ADAPTED_SNR_TIERS
+
+    dist = rc._neighbour_distance(table["X_IMAGE"], table["Y_IMAGE"])
+
+    def select(snr, max_ellip, fwhm_range):
+        rows = set()
+        for refs in refs_by_survey.values():
+            if len(refs):
+                src, _ = rc._matches(table, refs, snr=snr, max_ellip=max_ellip, neighbour_dist=dist)
+                rows.update(int(i) for i in src)
+        rows = np.array(sorted(rows), dtype=int)
+        fwhm = table["FWHM_IMAGE"][rows]
+        return rows[(fwhm >= fwhm_range[0]) & (fwhm <= fwhm_range[1])]
+
+    standard = (30.0, 0.3, (2.0, 10.0))
+    rows = select(*standard)
+    if len(rows) >= recipe.psf_degree1_stars:
+        return rows, *standard, False
+    cuts = rc._adapted_cuts(rc._exposure_evidence(table, refs_by_survey))
+    best = None
+    for snr in ADAPTED_SNR_TIERS:
+        limits = (snr, cuts["max_ellip"], cuts["fwhm_range"])
+        rows = select(*limits)
+        best = (rows, *limits, True)
+        if len(rows) >= recipe.psf_degree1_stars:
+            break
+    if len(best[0]) < recipe.psf_min_stars:
+        raise CCDRefused("psf_failed", f"only {len(best[0])} PSF stars")
+    return best
+
+
+def fit_psf(ldac, table, selection, work, recipe, vignette):
+    """Train PSFEx on the selected stars. Returns the model, its path and a summary."""
+    from astropy.io import fits
+    from decam_cosmology.calibration.psf import PSFExModel, build_psf
+    from decam_cosmology.calibration.zeropoint import psf_geometry
+
+    rows, snr, max_ellip, fwhm_range, _ = selection
+    fwhm = float(np.median(table["FWHM_IMAGE"][rows]))
+    geometry = psf_geometry(fwhm)
+    if geometry["size"] * geometry["sampling"] > vignette:
+        raise CCDRefused("psf_failed", f"stellar FWHM {fwhm:.1f} px too large for a {vignette} px vignette")
+    training = work / "psfstars.ldac"
+    with fits.open(ldac, memmap=False) as hdul:
+        hdul[2].data = hdul[2].data[rows]
+        hdul.writeto(training)
+    degree = 2 if len(rows) >= recipe.psf_degree2_stars else 1 if len(rows) >= recipe.psf_degree1_stars else 0
+    try:
+        path = build_psf(training, work / "ccd.psf", degree=degree, sampling=geometry["sampling"],
+                         size=geometry["size"], executable=find_executable("psfex"), sample_fwhm_range=fwhm_range,
+                         sample_minsn=min(20.0, snr), sample_maxellip=max_ellip)
+        model = PSFExModel(path)
+        header = fits.getheader(path, 1)
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise CCDRefused("psf_failed", f"PSFEx: {str(exc)[-200:]}") from exc
+    accepted = int(header.get("ACCEPTED", 0))
+    if accepted < recipe.psf_min_stars or not (np.isfinite(model.fwhm) and model.fwhm > 0):
+        raise CCDRefused("psf_failed", f"PSFEx accepted {accepted} of {len(rows)} stars")
+    if not grid_fits(model, recipe.psf_grid_size, recipe.stamp_mode):
+        raise CCDRefused("psf_too_broad", f"PSF_FWHM {model.fwhm:.1f} px does not fit a "
+                                          f"{recipe.psf_grid_size}-cell PSF grid")
+    return model, path, {"fwhm": fwhm, "n_psf": accepted, "psf_degree": degree,
+                         "psf_chi2": float(header.get("CHI2", np.nan))}
+
+
+def grid_fits(model, size, mode):
+    """Whether pad_grid(..., size) leaves every stamp rendered from the model unchanged.
+
+    A truncated stamp only draws on grid cells within the truncation radius plus the Lanczos-3 half-width.
+    """
+    from decam_cosmology.calibration.psf import LANCZOS_A, parse_stamp_mode
+
+    k = parse_stamp_mode(mode)
+    return model.cube.shape[1] <= size or (
+        k is not None and k * model.fwhm / model.sampling + LANCZOS_A <= size // 2)
+
+
+def pad_grid(grid, size):
+    """Zero-pad or trim an odd square PSF grid about its centre.
+
+    PSFEx grids change size with seeing while a bundle holds one size. The renderer treats everything outside
+    a grid as zero, so padding does not change a rendered stamp; see grid_fits for trimming.
+    """
+    m = grid.shape[0]
+    out = np.zeros((size, size), dtype=np.float32)
+    n = min(m, size)
+    a, b = (m - n) // 2, (size - n) // 2
+    out[b:b + n, b:b + n] = grid[a:a + n, a:a + n]
+    return out
+
+
+def cut_stamp(image, mask, x0, y0, size):
+    """Stamp with corner (x0, y0). Pixels off the CCD are 0 in the image and MASK_NOCOVER in the mask."""
+    ny, nx = image.shape
+    pix = np.zeros((size, size), np.float32)
+    flag = np.full((size, size), bundle.MASK_NOCOVER, np.int16)
+    xa, xb, ya, yb = max(x0, 0), min(x0 + size, nx), max(y0, 0), min(y0 + size, ny)
+    if xb > xa and yb > ya:
+        inner = np.s_[ya - y0:yb - y0, xa - x0:xb - x0]
+        pix[inner] = image[ya:yb, xa:xb]
+        flag[inner] = mask[ya:yb, xa:xb]
+    bad = ~np.isfinite(pix)
+    pix[bad] = 0.0
+    flag[bad & (flag == 0)] = 2   # CP code for "no value"
+    return pix, flag
+
+
+def wcs_text(header):
+    """The WCS cards of a CCD header as FITS header text."""
+    from astropy.io import fits
+
+    return fits.Header([c for c in header.cards if WCS_CARDS.match(c.keyword)]).tostring(padding=False)
+
+
+# ----------------------------------------------------------------------------------------------------
+# One CCD and one exposure
+# ----------------------------------------------------------------------------------------------------
+def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, cache, note, timer):
+    """Stage one CCD. Fills the dictionary `note` for the ledger; returns (StampSet, star table)."""
+    from decam_cosmology.calibration import recalibrate as rc
+    from decam_cosmology.calibration.catalogs import references
+    from decam_cosmology.calibration.passbands import parse_band
+    from decam_cosmology.calibration.psf import forced_flux, sky_sigma
+    from decam_cosmology.pixels.masks import flag_sources, without_codes
+
+    with timer.step("pixels"):
+        pixels, sky, mask, header, mask_header, sky_info, skysub = calibrate_pixels(
+            image, stem, ext, detpos, work, config, recipe)
+        sigma = sky_sigma(np.where(mask == 0, pixels, np.nan))
+        if not np.isfinite(sigma):
+            raise CCDRefused("no_sky", "sky noise could not be measured")
+    note.update(sky_mesh=int(sky_info["SKYBACK"]), sky_id=sky_info["SKYID"], sky_sigma=round(sigma, 3))
+    band = parse_band(str(header["FILTER"]))
+    mjd = float(header["MJD-OBS"])
+    gain = float(header["GAIN"])
+
+    with timer.step("detect"):
+        ldac, table, vignette = detect_sources(skysub, work, recipe, float(sky_info["SKYFWHM"]),
+                                               config.paths.sfft_root)
+    note["n_det"] = len(table["NUMBER"])
+
+    with timer.step("register"):
+        wcs = tg.as_wcs(header)
+        ra, dec = wcs.all_pix2world(table["XWIN_IMAGE"], table["YWIN_IMAGE"], 1)
+        cone = rc.ccd_sky_cone(ra, dec)
+        gaia = load_gaia(*cone, mjd, config, recipe, cache)
+        solution = register(header, table, gaia, mask, mask_header, config)
+        header = solution["header"]
+        ast_rms = float(header["ASTRMS"])
+        wcs = tg.as_wcs(header)
+        table["XWIN_WORLD"], table["YWIN_WORLD"] = wcs.all_pix2world(table["XWIN_IMAGE"], table["YWIN_IMAGE"], 1)
+    note.update(ast_rms=round(ast_rms, 4), ast_scatter=round(float(header["ASTSCAT"]), 4), ast_n=int(solution["n"]),
+                ast_route=solution["rescue"])
+
+    with timer.step("references"):
+        refs = references(*rc.ccd_sky_cone(table["XWIN_WORLD"], table["YWIN_WORLD"]), band,
+                          root=config.paths.calibration_root, order=config.reference_order,
+                          delve_root=config.paths.delve_dr2_root, cache=cache)
+
+    # Stars near masked pixels are left out. When that leaves too few, retry with the clearable codes
+    # (7, difference detection) taken as good, the package's rescue rule.
+    radius = 2.0 * (sky_info["SKYFWHM"] if np.isfinite(sky_info["SKYFWHM"]) else 5.0)
+    attempts = [mask]
+    if np.isin(mask, config.dq_star_rescue).any():
+        attempts.append(without_codes(mask, config.dq_star_rescue, header=mask_header))
+    solved = None
+    for attempt, star_mask in enumerate(attempts):
+        last = attempt == len(attempts) - 1
+        table["MASKED"] = flag_sources(star_mask, table["XWIN_IMAGE"], table["YWIN_IMAGE"], radius)
+        try:
+            with timer.step("psf"):
+                selection = pick_psf_stars(table, refs, recipe)
+                psf_dir = work / f"psf{attempt}"
+                psf_dir.mkdir()
+                model, psf_path, summary = fit_psf(ldac, table, selection, psf_dir, recipe, vignette)
+        except CCDRefused:
+            if last:
+                raise
+            continue
+        with timer.step("zeropoint"):
+            pos_ra, pos_dec, pos_source = zpt.catalogue_positions(table["XWIN_WORLD"], table["YWIN_WORLD"], gaia,
+                                                                  refs)
+            sx, sy = wcs.all_world2pix(pos_ra, pos_dec, 0, quiet=True)
+            smp = zpt.measure_stars(pixels, mask, model, sx, sy, sigma, gain, recipe.r_fit, recipe.stamp_mode)
+            adapted = selection[2] if selection[4] else None
+            phot = zpt.write_phot_table(psf_dir / "ccd.phot.fits", table, header, smp, smp, band, psf_path,
+                                        recipe.stamp_mode, summary["fwhm"], adapted)
+            try:
+                solved, zp_error = zpt.solve_zeropoint(phot, band, config, refs, cache), ""
+            except zpt.ZeropointFailed as exc:
+                zp_error = str(exc)
+        if solved is not None or last:
+            break
+    note.update(fwhm=round(summary["fwhm"], 3), psf_fwhm=round(model.fwhm, 3), n_psf=summary["n_psf"],
+                psf_degree=summary["psf_degree"], psf_chi2=round(summary["psf_chi2"], 3))
+    if attempt:
+        note["mask_rescue"] = True
+
+    pipe_zp = None
+    stars = pd.DataFrame()
+    if solved is not None:
+        stars = solved.stars
+        stars["pos_source"] = pos_source[stars["row"].to_numpy()].astype(str)
+        stars["coverage"] = smp["coverage"][stars["row"].to_numpy()]
+        stars["fit_sky"] = smp["sky"][stars["row"].to_numpy()]
+        stars.insert(0, "detpos", detpos)
+        note.update(zp=round(float(solved.cards["ZPFC0"]), 5), zp_n=solved.nstar, zp_src=solved.ladder,
+                    zp_step=solved.cards["FPSFZSTP"], zp_flagged=bool(solved.cards["FPSFZFL"]),
+                    zp_plane=bool(solved.cards["ZPSPAT"]), zp_scatter=round(float(solved.cards["PSFRMS"]), 4))
+        with timer.step("zp_pipe"):
+            # For reference: the forced-PSF estimator behind the package's native products (clipped stamp at
+            # the measured centroid, no local sky), solved on the same standards.
+            flux, err, flag = forced_flux(pixels, model, table["XWIN_IMAGE"], table["YWIN_IMAGE"], sigma, gain=gain,
+                                          mode=None, mask=np.where(zpt.good_pixels(mask), 0, mask), backend="numpy")
+            pipe = zpt.write_phot_table(psf_dir / "pipe.phot.fits", table, header, smp,
+                                        {"flux": flux, "flux_err": err, "flag": flag}, band, psf_path, "clip",
+                                        summary["fwhm"], adapted)
+            try:
+                pipe_zp = zpt.solve_zeropoint(pipe, band, config, None, cache)
+                note["zp_pipe"] = round(float(pipe_zp.cards["ZPFC0"]), 5)
+            except zpt.ZeropointFailed:
+                pass
+    else:
+        note["zp_error"] = zp_error[:200]
+
+    with timer.step("stamps"):
+        hits = tg.targets_on_ccd(wcs, pixels.shape, targets)
+        size, half = recipe.stamp_size, recipe.stamp_size // 2
+        n = len(hits)
+        epochs = np.zeros(n, dtype=bundle.EPOCH_DTYPE)
+        images = np.zeros((n, size, size), np.float32)
+        masks = np.zeros((n, size, size), np.int16)
+        grids = np.zeros((n, recipe.psf_grid_size, recipe.psf_grid_size), np.float32)
+        common = dict(
+            expnum=int(primary["EXPNUM"]), ccdnum=int(header["CCDNUM"]), detpos=detpos, band=band, mjd=mjd,
+            night=int(np.floor(mjd - 0.5)), exptime=float(header["EXPTIME"]),
+            airmass=float(header.get("AIRMASS", np.nan)), propid=str(primary.get("PROPID", "")).strip(),
+            plver=str(primary.get("PLVER", "")).strip(), gain=gain, rdnoise=float(header["RDNOISE"]),
+            sky_sigma=sigma, fwhm_px=summary["fwhm"], psf_fwhm=model.fwhm, psf_samp=model.sampling, astrms=ast_rms,
+            i10obs=solved.cards["I10OBS"] if solved else np.nan, i10std=solved.cards["I10STD"] if solved else np.nan,
+            zp=np.nan, zp_err=np.nan, zp_nstar=solved.nstar if solved else 0,
+            zp_ladder=solved.ladder if solved else "", zp_pipe=np.nan)
+        for k, (name, x, y) in enumerate(zip(hits["name"], hits["x"], hits["y"])):
+            row = epochs[k]
+            for key, value in common.items():
+                row[key] = value
+            ix, iy = int(np.floor(x + 0.5)), int(np.floor(y + 0.5))
+            row["name"], row["xc"], row["yc"] = name, x, y
+            row["x0"], row["y0"] = ix - half, iy - half
+            row["sky_level"] = sky[iy, ix]
+            images[k], masks[k] = cut_stamp(pixels, mask, ix - half, iy - half, size)
+            grids[k] = pad_grid(model.model(x + 1.0, y + 1.0), recipe.psf_grid_size)
+
+            status = 0
+            if (masks[k] == bundle.MASK_NOCOVER).any():
+                status |= bundle.STATUS_PARTIAL
+            if solved is not None:
+                row["zp"], row["zp_err"] = (float(v) for v in solved.at(x, y))
+            if pipe_zp is not None:
+                row["zp_pipe"] = float(pipe_zp.at(x, y)[0])
+            if not np.isfinite(row["zp"]):
+                status |= bundle.STATUS_ZP_FAILED
+            if not ast_rms <= recipe.ast_rms_max_px:
+                status |= bundle.STATUS_AST_POOR
+            jj, ii = np.mgrid[:size, :size]
+            core = np.hypot(ii + ix - half - x, jj + iy - half - y) <= recipe.core_radius_fwhm * summary["fwhm"]
+            if not zpt.good_pixels(masks[k])[core].all():
+                status |= bundle.STATUS_MASKED_CORE
+            row["status"] = status
+        stamps = bundle.StampSet(epochs, images, masks, grids, [wcs_text(header)] * n)
+    note["n_stamps"] = n
+    return stamps, stars
+
+
+def empty_stampset(recipe):
+    s, m = recipe.stamp_size, recipe.psf_grid_size
+    return bundle.StampSet(np.zeros(0, bundle.EPOCH_DTYPE), np.zeros((0, s, s)), np.zeros((0, s, s)),
+                           np.zeros((0, m, m)), [])
+
+
+def _ledger_json(ledger):
+    """Ledger without its bulkiest optional entries when it would not fit in an HDF5 attribute."""
+    ledger = json.loads(json.dumps(ledger, default=float))
+    for key in ("seconds", "sky_id", "psf_chi2", "ast_scatter"):
+        if len(json.dumps(ledger)) <= LEDGER_MAX_BYTES:
+            break
+        for entry in ledger["ccds"].values():
+            entry.pop(key, None)
+    return ledger
+
+
+def stage_exposure(exposure, targets, out_path, recipe=None, **options):
+    """Stage one exposure into one shard.
+
+    Parameters
+    ----------
+    exposure : exposure number (resolved with the local inventory) or a mapping with image_path and dq_path
+    targets : target table (see campari.decam.targets)
+    out_path : shard file to write
+    recipe : Recipe, default settings if omitted
+    detectors : restrict to these CCD names (for tests)
+    tmpdir : node-local scratch space, default $TMPDIR or /tmp
+    star_table_path : also write the calibration-star residuals of all CCDs to this parquet file
+    cache : decam_cosmology CatalogConeCache to share between exposures
+
+    Returns the ledger. CCDs that fail a quality rule are recorded there and left out of the shard. Any other
+    failure raises, and no shard is written.
+    """
+    from astropy.utils.exceptions import AstropyWarning
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", AstropyWarning)   # CP headers trigger one on every CCD
+        with programs_on_path():
+            return _stage_exposure(exposure, targets, out_path, recipe, **options)
+
+
+def _stage_exposure(exposure, targets, out_path, recipe=None, *, detectors=None, tmpdir=None, star_table_path=None,
+                    cache=None):
+    from decam_cosmology.calibration.catalogs import CatalogConeCache
+    from decam_cosmology.calibration.passbands import parse_band
+    from decam_cosmology.pixels.brighter_fatter import clear_dq_cache
+
+    recipe = recipe or Recipe()
+    config = recipe.config()
+    cache = cache or CatalogConeCache()
+    if isinstance(exposure, (int, np.integer)):
+        table, missing = tg.resolve_exposures([exposure])
+        if missing:
+            raise FileNotFoundError(f"exposure {exposure}: {missing[int(exposure)]}")
+        exposure = table.iloc[0]
+    t0 = time.perf_counter()
+    ledger = {"ccds": {}, "recipe": recipe.describe()}
+    parts, star_tables = [], []
+    work = pathlib.Path(tempfile.mkdtemp(prefix="smpstage_", dir=tmpdir or os.environ.get("TMPDIR") or "/tmp"))
+    old_tempdir, tempfile.tempdir = tempfile.tempdir, str(work)   # PSFEx working files of the package
+    try:
+        image, stem = link_exposure(exposure["image_path"], exposure["dq_path"], work / "exposure")
+        primary, ccds, excluded = find_ccds(image, targets, recipe.excluded_detectors)
+        expnum, band = int(primary["EXPNUM"]), parse_band(str(primary["FILTER"]))
+        if "expnum" in exposure and int(exposure["expnum"]) != expnum:
+            raise ValueError(f"{exposure['image_path']} is exposure {expnum}, not {exposure['expnum']}")
+        for _, detpos, _, n in excluded:
+            ledger["ccds"][detpos] = {"status": "excluded_detector", "n_targets": n}
+        for ext, detpos, ccdnum, n in ccds:
+            if detectors is not None and detpos not in detectors:
+                continue
+            note, timer = {"status": "ok", "n_targets": n}, Timer()
+            ledger["ccds"][detpos] = note
+            ccd_work = work / detpos
+            ccd_work.mkdir()
+            try:
+                stamps, stars = stage_ccd(image, stem, ext, detpos, primary, targets, ccd_work, recipe, config,
+                                          cache, note, timer)
+                parts.append(stamps)
+                star_tables.append(stars)
+            except CCDRefused as exc:
+                note.update(status=exc.status, reason=str(exc)[:300])
+            finally:
+                note["seconds"] = dict(timer)
+                shutil.rmtree(ccd_work, ignore_errors=True)
+        ledger["seconds"] = round(time.perf_counter() - t0, 1)
+        parts = [p for p in parts if len(p)]
+        stamps = bundle.StampSet.concatenate(parts) if parts else empty_stampset(recipe)
+        if star_table_path is not None:
+            filled = [s for s in star_tables if len(s)]
+            if filled:
+                path = pathlib.Path(star_table_path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+                pd.concat(filled, ignore_index=True).assign(expnum=expnum, band=band).to_parquet(tmp, index=False)
+                os.replace(tmp, path)
+        bundle.write_stampset(out_path, stamps, "shard", expnum=expnum, band=band, recipe=recipe.id,
+                              ledger=_ledger_json(ledger))
+    finally:
+        tempfile.tempdir = old_tempdir
+        clear_dq_cache()
+        shutil.rmtree(work, ignore_errors=True)
+    return ledger
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m campari.decam.staging", description=__doc__.split("\n")[0])
+    parser.add_argument("--exposures", required=True, help="exposure list (CSV)")
+    parser.add_argument("--targets", required=True, help="target list (CSV)")
+    parser.add_argument("--out-dir", required=True, help="directory for shard_<expnum>.h5")
+    parser.add_argument("--expnum", type=int, nargs="+", help="only these exposures of the list")
+    parser.add_argument("--recipe", help="YAML file overriding Recipe fields")
+    parser.add_argument("--tmpdir", help="node-local scratch space (default $TMPDIR or /tmp)")
+    parser.add_argument("--overwrite", action="store_true", help="redo exposures whose shard exists")
+    args = parser.parse_args(argv)
+
+    recipe = Recipe.from_yaml(args.recipe) if args.recipe else Recipe()
+    targets = tg.read_targets(args.targets)
+    exposures = tg.read_exposures(args.exposures)
+    if args.expnum:
+        unknown = sorted(set(args.expnum) - set(exposures["expnum"]))
+        if unknown:
+            parser.error(f"not in {args.exposures}: {unknown}")
+        exposures = exposures[exposures["expnum"].isin(args.expnum)]
+    out_dir = pathlib.Path(args.out_dir)
+    print(f"recipe {recipe.id}: {len(exposures)} exposures, {len(targets)} targets", flush=True)
+
+    failed = []
+    for _, exposure in exposures.iterrows():
+        expnum = int(exposure["expnum"])
+        shard = out_dir / f"shard_{expnum}.h5"
+        if shard.exists() and not args.overwrite:
+            print(f"{expnum}: shard exists, skipped", flush=True)
+            continue
+        try:
+            ledger = stage_exposure(exposure, targets, shard, recipe, tmpdir=args.tmpdir,
+                                    star_table_path=out_dir / "zpstars" / f"zpstars_{expnum}.parquet")
+        except Exception:
+            failed.append(expnum)
+            print(f"{expnum}: FAILED\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+            continue
+        ccds = ledger["ccds"].values()
+        n_ok = sum(c["status"] == "ok" for c in ccds)
+        n_stamps = sum(c.get("n_stamps", 0) for c in ccds)
+        print(f"{expnum}: {n_ok}/{len(ccds)} CCDs, {n_stamps} stamps, {ledger['seconds']:.0f} s", flush=True)
+    if failed:
+        print(f"{len(failed)} exposures failed: {failed}", file=sys.stderr)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

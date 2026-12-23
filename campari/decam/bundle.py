@@ -19,6 +19,7 @@ Layout (N = number of stamps in the file, S = stamp size in pixels, M = PSFEx gr
     /psf_grid    (N, M, M)  float32  PSFEx model evaluated at the target position: the oversampled grid
                                      that `decam_cosmology.calibration.psf` renders with Lanczos-3
     /wcs         (N,)       str      FITS header text of the registered full-CCD WCS (TPV)
+    /long_attrs  group      str      file attributes too long for an HDF5 attribute (read back as attrs)
 
 Conventions
 -----------
@@ -84,6 +85,10 @@ EPOCH_DTYPE = np.dtype([
 ])
 
 _REQUIRED_STACKS = ("image", "mask", "psf_grid")
+
+# File attributes longer than this are stored as datasets under _LONG_ATTR_GROUP and read back as attributes.
+_MAX_ATTR_BYTES = 32000
+_LONG_ATTR_GROUP = "long_attrs"
 
 
 def _as_str(value):
@@ -186,7 +191,12 @@ def write_stampset(path, stampset, kind, **attrs):
                     value = _as_str(value)
                 elif isinstance(value, np.generic):
                     value = value.item()
-                f.attrs[key] = value
+                if isinstance(value, str) and len(value.encode()) > _MAX_ATTR_BYTES:
+                    # HDF5 attributes are limited to 64 KiB; long text (e.g. a ledger) goes in a dataset.
+                    f.create_dataset(f"{_LONG_ATTR_GROUP}/{key}", data=value,
+                                     dtype=h5py.string_dtype(encoding="utf-8"))
+                else:
+                    f.attrs[key] = value
             f.create_dataset("epochs", data=stampset.epochs)
             n = len(stampset)
             for label in _REQUIRED_STACKS:
@@ -213,6 +223,9 @@ def read_stampset(path):
         attrs = {}
         for key, value in f.attrs.items():
             attrs[key] = _as_str(value) if isinstance(value, (bytes, np.bytes_, str)) else value
+        if _LONG_ATTR_GROUP in f:
+            for key, dset in f[_LONG_ATTR_GROUP].items():
+                attrs[key] = _as_str(dset[()])
         return StampSet(f["epochs"][()], f["image"][()], f["mask"][()], f["psf_grid"][()],
                         [_as_str(w) for w in f["wcs"][()]], attrs=attrs)
 
