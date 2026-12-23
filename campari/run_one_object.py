@@ -10,6 +10,7 @@ import numpy as np
 from numpy.linalg import LinAlgError
 import multiprocessing
 import scipy.sparse as sp
+from scipy import ndimage
 import sys
 from types import SimpleNamespace
 
@@ -149,7 +150,8 @@ class BlockFit:
 
     With reweightable=True (which implies movable) the pixel weights can be changed too, see `set_weights`. The grid
     arrays of all images are then kept, in single precision, whose rounding is far below any other error of the PSF
-    model.
+    model. Only the pixels with weight and their direct neighbours are kept, which halves the memory: a deep field has
+    thousands of images. Models are 0 on the other pixels.
     """
 
     def __init__(self, cutout_image_list, whole_sca_wcs_list, weights, num_detect_images, kwarg_dict, nprocs,
@@ -176,6 +178,8 @@ class BlockFit:
         self.kwarg_dict = kwarg_dict | {"subtract_background_method": None}
 
         self.data = [im.data.flatten() for im in cutout_image_list]
+        # Pixels whose grid arrays are kept, for each image.
+        self.rows = [self._rows_to_keep(i) if reweightable else slice(None) for i in range(num_images)]
         cache_bytes = Config.get().value("photometry.campari.solver_cache_gb", default=2) * 1e9
         self.cache = {}
         options = Config.get().value("photometry.campari.solver_options", default=None) or {}
@@ -193,10 +197,10 @@ class BlockFit:
                                                             self.kwarg_dict, nprocs):
             A, L, names = self._design(i, bg_model, transient_model)
             if reweightable:
-                A = np.asarray(A, dtype=np.float32)
+                A = np.asarray(A[self.rows[i]], dtype=np.float32)
             keep = reweightable or (movable and i >= self.num_dark)
             if not (movable and i >= self.num_dark):
-                self.accumulator.add_image(A, L, self.data[i], weights[i], names)
+                self._add_image(self.accumulator, i, A, L, names)
             # Slices of a prebuilt matrix cost nothing to keep.
             cache_bytes -= A.nbytes if self.prebuilt_psf is None else 0
             if cache_bytes >= 0 or keep:
@@ -208,6 +212,22 @@ class BlockFit:
         self._last_columns = {}
         if movable:
             self._transients = [self._transient_psf(i) for i in range(self.num_dark, num_images)]
+
+    def _rows_to_keep(self, i):
+        shape = self.images[i].image_shape
+        return ndimage.binary_dilation(self.weights[i].reshape(shape) > 0, structure=np.ones((3, 3))).ravel()
+
+    def _add_image(self, accumulator, i, A, L, names, shape_derivative=None):
+        rows = self.rows[i]
+        accumulator.add_image(A, L[rows], self.data[i][rows], self.weights[i][rows], names,
+                              shape_derivative=None if shape_derivative is None else shape_derivative[rows])
+
+    def _times_grid(self, i, vector):
+        """Image i's grid array times one value (or a row of values) per grid point; 0 for pixels that are not kept."""
+        A = self.cache[i][0]
+        out = np.zeros((len(self.data[i]), *np.shape(vector)[1:]))
+        out[self.rows[i]] = A @ vector.astype(A.dtype)
+        return out
 
     def _design(self, i, bg_model, transient_model):
         npix = self.images[i].data.size
@@ -274,7 +294,7 @@ class BlockFit:
         for i in range(self.num_dark, len(self.images)):
             transient, derivative = self._transient_columns(i, offset, step)
             A, L, names = self._design(i, self.cache[i][0], transient)
-            accumulator.add_image(A, L, self.data[i], self.weights[i], names, shape_derivative=derivative)
+            self._add_image(accumulator, i, A, L, names, shape_derivative=derivative)
         solution = accumulator.solve(rcond=self.rcond)
         solution.offset, solution.step, solution.rate = tuple(offset), step, None
         return solution
@@ -286,11 +306,17 @@ class BlockFit:
         """
         if not self.reweightable:
             raise ValueError("This fit was not set up with reweightable=True")
-        self.weights = [np.asarray(w, dtype=float) for w in weights]
+        weights = [np.asarray(w, dtype=float) for w in weights]
+        for i, weight in enumerate(weights):
+            # Such a pixel would be left out of the fit without a word.
+            if np.any(weight[~self.rows[i]] > 0):
+                raise ValueError(f"Image {i}: weight on pixels whose grid arrays were not kept, because they and "
+                                 "their neighbours had no weight when the fit was set up")
+        self.weights = weights
         self.accumulator = SceneAccumulator(self.grid_size, regulariser=self.regulariser)
         for i in range(self.num_dark):
             A, L = self.cache[i]
-            self.accumulator.add_image(A, L, self.data[i], self.weights[i], ("sky",) * self.fit_sky)
+            self._add_image(self.accumulator, i, A, L, ("sky",) * self.fit_sky)
 
     def components(self, solution, i):
         """Models of image i as flat arrays, for a solution from `evaluate`.
@@ -302,9 +328,7 @@ class BlockFit:
         An image without any weight has no fitted sky and flux. They are then the best ones for the solution's scene and
         the weights given to the constructor, so that the image can still be compared with the model.
         """
-        A = self.cache[i][0]
-        static = np.asarray(A @ solution.grid.astype(A.dtype), dtype=float) if self.grid_size \
-            else np.zeros(len(self.data[i]))
+        static = self._times_grid(i, solution.grid)
         columns, derivative = [np.ones(len(static))] * self.fit_sky, None
         if i >= self.num_dark:
             transient, derivative = self._transient_columns(i, solution.offset, solution.step)
@@ -319,8 +343,8 @@ class BlockFit:
         change = np.zeros((len(static), 2)) if derivative is None else theta[0] * derivative
         if self.grid_size and self.num_detect_images:
             if solution.rate is None:
-                solution.rate = solution.scene_rate().astype(A.dtype)
-            change = change + A @ solution.rate
+                solution.rate = solution.scene_rate()
+            change = change + self._times_grid(i, solution.rate)
         transient = np.zeros(len(static)) if derivative is None else theta[0] * L[:, 0]
         return transient, np.hypot(*change.T), static, sky
 
@@ -360,8 +384,10 @@ class BlockFit:
         galaxy_only_model_images = [None] * num_images
 
         def store_models(i, A, L):
-            model_images[i] = solution.evaluate_image(i, A, L, data[i], weights[i])
-            galaxy_only_model_images[i] = solution.image_model(i, A, L, exclude=("sn",))
+            rows = self.rows[i]
+            model_images[i], galaxy_only_model_images[i] = np.zeros((2, len(data[i])))
+            model_images[i][rows] = solution.evaluate_image(i, A, L[rows], data[i][rows], weights[i][rows])
+            galaxy_only_model_images[i][rows] = solution.image_model(i, A, L[rows], exclude=("sn",))
 
         rebuild = [i for i in range(num_images) if i not in cache]
         for i in list(cache):

@@ -16,7 +16,12 @@ import numbers
 
 import numpy as np
 from decam_cosmology.calibration.psf import DEFAULT_PHOT_STAMP, PSFExModel, parse_stamp_mode, psf_stamps_batch
-from snappl.psf import PSF
+
+from campari.decam.deferred import defer_unused
+
+defer_unused()  # before the first import of snappl.psf, which would otherwise contact github.com
+
+from snappl.psf import PSF  # noqa: E402
 
 _REGISTERED = {}
 

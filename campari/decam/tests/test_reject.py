@@ -52,6 +52,45 @@ def test_clean_data_are_untouched():
     np.testing.assert_allclose(on.flux_cov, off.flux_cov, rtol=1e-4, atol=1e-4)
 
 
+def test_table_does_not_need_the_pixels_that_are_not_kept():
+    """BlockFit keeps grid arrays only for pixels with weight and their neighbours when weights can change. The host
+    terms of the error model use the host image and its gradient, and must be those of the full images."""
+    stampset, _ = simulate(seed=1)
+    errors = {CAMPARI + "decam.error_model.enabled": True}
+    off, on = fit(stampset, SMALL | errors), fit(stampset, ON | errors)
+    full, kept = (np.reshape(f.model.galaxy_only_model_images, (-1, 25, 25)) for f in (off, on))
+    used = np.reshape(off.model.wgt_matrix, full.shape) > 0
+    assert np.all(full != 0) and 0.2 < np.mean(kept == 0) < 0.6
+    np.testing.assert_allclose(kept[used], full[used], rtol=1e-4, atol=1e-4)  # single precision
+    for column in ("HOST_FLUX", "HOST_GRAD", "HOST_PHOTERR", "DARK_FLUX", "CHI2", "FLUXERR_HOST", "FLUXCALERR"):
+        np.testing.assert_allclose(on.table[column], off.table[column], rtol=1e-3, atol=1e-3, err_msg=column)
+
+
+def test_weight_cannot_be_given_to_pixels_that_are_not_kept(monkeypatch):
+    """A pixel without weight at the start, away from those with weight, has no grid array. Weight given to it later
+    would be ignored silently, so it is refused, and the fit is left as it was."""
+    stampset, _ = simulate(seed=1)
+    seen = []
+    run = reject.Rejector.run
+
+    def checked(self, *args, **kwargs):
+        problem = self.problem
+        before = [w.copy() for w in problem.weights]
+        outside = np.flatnonzero(~problem.rows[0])
+        assert len(outside) and not before[0][outside].any()
+        bad = [w.copy() for w in before]
+        bad[0][outside[0]] = 1.0
+        with pytest.raises(ValueError, match="not kept"):
+            problem.set_weights(bad)
+        assert all(np.array_equal(a, b) for a, b in zip(problem.weights, before))
+        seen.append(True)
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(reject.Rejector, "run", checked)
+    on = fit(stampset, ON)
+    assert seen and on.rejection.status == "clean"
+
+
 @pytest.mark.parametrize("epoch", [5, 25])
 def test_a_bleed_column_is_cut_out(epoch):
     """A bright column 5 px from the target, in an anchor (5) or a lit epoch (25), costs pixels and not the epoch."""

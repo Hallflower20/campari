@@ -72,6 +72,10 @@ def test_outcomes_and_files(setup, workers):
 
     marker = json.loads((out / "sn1_r.json").read_text())
     assert marker["status"] == "done" and marker["recipe"] == "SIMULATED" and marker["seconds"] > 0
+    # The time of the whole target is accounted for, stage by stage.
+    assert abs(sum(marker["stage_seconds"].values()) - marker["seconds"]) < 0.02
+    assert {"read", "build", "table", "write"} <= set(marker["stage_seconds"]) and marker["worker_peak_gb"] > 0.05
+    assert abs(pd.Timestamp.now("UTC") - pd.Timestamp(marker["started"])) < pd.Timedelta("10min")
     assert (marker["n_epochs"], marker["n_window"], marker["n_anchor"]) == (14, 6, 8)
     assert 0.8 < marker["chi2_dof"] < 1.2
     assert marker["config_digest"] == json.loads((out / fb.CONFIG_FILE).read_text())["config_digest"]

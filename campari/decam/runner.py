@@ -41,6 +41,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -62,6 +63,18 @@ from campari.decam.windows import in_intervals
 DEFAULT_CONFIG = pathlib.Path(__file__).parent / "decam_config.yaml"
 FLUXCAL_ZP = 27.5
 COMMON_ZP = 31.4  # campari.data_construction.construct_images scales all images to this
+
+
+class StageTimer(dict):
+    """Seconds spent per stage: `with timer("build"): ...` adds to timer["build"]."""
+
+    @contextlib.contextmanager
+    def __call__(self, stage):
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            self[stage] = self.get(stage, 0.0) + time.perf_counter() - start
 
 
 @dataclass
@@ -111,6 +124,12 @@ def campari_config(config=None, overrides=None):
         Config._default = previous
         Config._configs.pop(str(pathlib.Path(f.name).resolve()), None)
         os.unlink(f.name)
+
+
+def preload(config=None):
+    """Import everything a fit needs. Before worker processes are forked, so that they do not each do it."""
+    with campari_config(config):
+        _load_run_one_object()
 
 
 def _load_run_one_object():
@@ -207,7 +226,7 @@ def fit_stampset(stampset, band, mjd_start=None, mjd_end=None, ra=None, dec=None
 
 
 def fit_bands(stampset, bands, mjd_start=None, mjd_end=None, ra=None, dec=None, config=None, overrides=None,
-              object_type="SN", nprocs=1, intervals=None, fit_position=False):
+              object_type="SN", nprocs=1, intervals=None, fit_position=False, timer=None):
     """Fit several bands of a StampSet.
 
     With fit_position=True all bands share one fitted position. Otherwise they have nothing in common, and are
@@ -215,7 +234,11 @@ def fit_bands(stampset, bands, mjd_start=None, mjd_end=None, ra=None, dec=None, 
 
     Returns a dict band -> BundleFit, or the exception for a band that could not be fitted. The position is then fitted
     to the remaining bands.
+
+    timer : StageTimer that is given the seconds spent on "images", "build" (cutouts, weights, PSF models and, for a
+        plain fit, the solution), "position", "reject", "models" (model images) and "table" (table and error model)
     """
+    timer = StageTimer() if timer is None else timer
     ra = float(stampset.attrs["ra"] if ra is None else ra)
     dec = float(stampset.attrs["dec"] if dec is None else dec)
     if intervals is None:
@@ -233,28 +256,37 @@ def fit_bands(stampset, bands, mjd_start=None, mjd_end=None, ra=None, dec=None, 
         prepared = {}
         for band in bands:
             try:
-                sub, dropped, arguments = _fit_arguments(stampset, band, intervals, ra, dec, opt, object_type, nprocs)
-                run = _load_run_one_object()
+                with timer("images"):
+                    sub, dropped, arguments = _fit_arguments(stampset, band, intervals, ra, dec, opt, object_type,
+                                                             nprocs)
+                    run = _load_run_one_object()
                 if fit_position or rejecting.enabled:
-                    prepared[band] = (sub, dropped, *run(**arguments, prepare_only=True,
-                                                         reweightable=rejecting.enabled))
+                    with timer("build"):
+                        prepared[band] = (sub, dropped, *run(**arguments, prepare_only=True,
+                                                             reweightable=rejecting.enabled))
                 else:
-                    fits[band] = _bundle_fit(sub, dropped, run(**arguments), opt)
+                    with timer("build"):
+                        model = run(**arguments)
+                    with timer("table"):
+                        fits[band] = _bundle_fit(sub, dropped, model, opt)
             except Exception as e:
                 fits[band] = e
         if prepared:
             position, rejections = _settle([p[2] for p in prepared.values()], [p[0] for p in prepared.values()], opt,
-                                           fit_position, rejecting)
+                                           fit_position, rejecting, timer)
             for (band, (sub, dropped, problem, finish)), rejection in zip(prepared.items(), rejections):
                 extra = None
                 if position is not None and position.moved:
                     extra = positions.flux_covariance_from_position(problem.solution, position.cov)
-                fits[band] = _bundle_fit(sub, dropped, finish(), opt, position, extra, rejection,
-                                         problem.initial_weights)
+                with timer("models"):
+                    model = finish()
+                with timer("table"):
+                    fits[band] = _bundle_fit(sub, dropped, model, opt, position, extra, rejection,
+                                             problem.initial_weights)
     return {band: fits[band] for band in bands}
 
 
-def _settle(problems, epochs, opt, fit_position, rejecting):
+def _settle(problems, epochs, opt, fit_position, rejecting, timer):
     """Position and rejections of the bands of one target. Leaves every problem with its final solution.
 
     With both on, they alternate: a wrong position leaves residuals that look like artefacts, and artefacts pull the
@@ -271,7 +303,8 @@ def _settle(problems, epochs, opt, fit_position, rejecting):
                     for p, e in zip(problems, rows)]
 
     def locate():
-        return positions.fit_position(problems, pixel_scale, settings, registration) if fit_position else None
+        with timer("position"):
+            return positions.fit_position(problems, pixel_scale, settings, registration) if fit_position else None
 
     if not rejecting.enabled:
         return locate(), [None] * len(problems)
@@ -286,7 +319,8 @@ def _settle(problems, epochs, opt, fit_position, rejecting):
                                           0.0 if moved else rejecting.position_error_px))
     for _ in range(3):
         offset = position.offset if position is not None else (0.0, 0.0)
-        changed = [r.run(offset) for r in rejectors]
+        with timer("reject"):
+            changed = [r.run(offset) for r in rejectors]
         if not fit_position or not any(changed):
             break
         position = locate()

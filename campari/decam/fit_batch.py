@@ -14,6 +14,11 @@ One fit per (target, band), written to the output directory as
     <name>_<band>_cov.npz    covariance of the supernova fluxes
     <name>_<band>.json       marker, written last: status, window, config digest, staging recipe, code version, time
 
+`seconds` in the marker is all time a worker spent on the target from opening the bundle to writing the markers, divided
+by the bands fitted together, and `started` is when it opened the bundle. stage_seconds splits the time up.
+worker_peak_gb is the largest memory the worker has used so far, for this target or an earlier one. The command prints a
+line with the time when the process starts, when its imports are done and when its workers are ready.
+
 With --fit-position the marker also has the position (pos_ra, pos_dec, the one used), its offset from the input, the
 covariance of the fit in arcsec^2, and pos_status: "converged", or the reason why the input position was kept.
 
@@ -44,11 +49,24 @@ import os
 for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_var, "1")
 
+import datetime  # noqa: E402
+import socket  # noqa: E402
+
+
+def _log(message):
+    print(f"{datetime.datetime.now().isoformat(timespec='seconds')} {message}", flush=True)
+
+
+if __name__ == "__main__":
+    # Before the imports below, which take seconds, or for ever if the file system or something they call hangs.
+    _log(f"fit_batch: process {os.getpid()} started on {socket.gethostname()}, importing")
+
 import argparse  # noqa: E402
 import hashlib  # noqa: E402
 import json  # noqa: E402
 import multiprocessing  # noqa: E402
 import pathlib  # noqa: E402
+import resource  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
@@ -60,7 +78,8 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from campari.decam.bundle import StampSet, read_stampset  # noqa: E402
-from campari.decam.runner import campari_config, drop_reasons, fit_bands, save_covariance, save_table  # noqa: E402
+from campari.decam.runner import (StageTimer, campari_config, drop_reasons, fit_bands, preload,  # noqa: E402
+                                  save_covariance, save_table)
 from campari.decam.windows import in_intervals, parse_intervals, read_windows  # noqa: E402
 
 CONFIG_FILE = "fit_config.json"
@@ -249,9 +268,19 @@ def _rejection_summary(rejection, table):
             "reject_plain_fits": rejection.iterations[1]}
 
 
-def _fit_group(stampset, name, bands, window, out_dir, job):
-    """Fit bands that share a position (or a single band) and write their files. Returns their markers."""
-    start = time.perf_counter()
+def peak_memory_gb():
+    """Largest resident memory of this process so far."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 ** 2
+
+
+def _fit_group(stampset, name, bands, window, out_dir, job, read_seconds=0.0):
+    """Fit bands that share a position (or a single band) and write their files. Returns their markers.
+
+    read_seconds : time spent on this group before the call, i.e. its share of reading the bundle
+    """
+    start = time.perf_counter() - read_seconds
+    started = datetime.datetime.now().astimezone() - datetime.timedelta(seconds=read_seconds)
+    timer = StageTimer(read=read_seconds)
     markers, parts = {}, []
     ra, dec, validation = float(stampset.attrs["ra"]), float(stampset.attrs["dec"]), {}
     if job["position_error_px"]:
@@ -274,7 +303,8 @@ def _fit_group(stampset, name, bands, window, out_dir, job):
             overrides["photometry.campari.grid_options.type"] = "none"
         fits = fit_bands(StampSet.concatenate(parts, attrs=stampset.attrs), ready, ra=ra, dec=dec,
                          intervals=parse_intervals(window["intervals"]), config=job["config"], overrides=overrides,
-                         object_type="star" if is_star else "SN", fit_position=job["fit_position"] != "none")
+                         object_type="star" if is_star else "SN", fit_position=job["fit_position"] != "none",
+                         timer=timer)
 
     done = []
     for band in bands:
@@ -284,15 +314,16 @@ def _fit_group(stampset, name, bands, window, out_dir, job):
             done.append(_failure(name, band, window, job, f"{type(fit).__name__}: {fit}",
                                  "".join(traceback.format_exception(fit))))
             continue
-        table_path, cov_path, marker_path = _outputs(out_dir, name, band)
+        table_path, cov_path, _ = _outputs(out_dir, name, band)
         if fit is None:
             table_path.unlink(missing_ok=True)
             cov_path.unlink(missing_ok=True)
         else:
-            _write_atomic(table_path, lambda tmp: save_table(fit.table, tmp))
-            if fit.flux_cov is not None:
-                _write_atomic(cov_path, lambda tmp: save_covariance(fit.table, fit.flux_cov, tmp,
-                                                                    fit.flux_cov_position, fit.flux_cov_total))
+            with timer("write"):
+                _write_atomic(table_path, lambda tmp: save_table(fit.table, tmp))
+                if fit.flux_cov is not None:
+                    _write_atomic(cov_path, lambda tmp: save_covariance(fit.table, fit.flux_cov, tmp,
+                                                                        fit.flux_cov_position, fit.flux_cov_total))
             # Fitted parameters: the well-determined scene directions, and a sky and a flux per image.
             diagnostics = fit.model.solver_diagnostics or {}
             n_scene = diagnostics.get("rank", len(fit.model.ra_grid))
@@ -302,10 +333,20 @@ def _fit_group(stampset, name, bands, window, out_dir, job):
             marker |= {"status": "done", "n_flagged": int(np.sum(fit.table["FLUX_FLAG"] > 0)),
                        "chi2_dof": float(used["CHI2"].sum() / dof) if dof > 0 else None,
                        **_position_summary(fit), **validation, **rejection}
-        # Bands fitted together share the time equally.
-        marker["seconds"] = round((time.perf_counter() - start) / max(len(ready), 1), 3)
-        _write_json(marker_path, marker)
         done.append(marker)
+
+    # Markers last, when the time is known. Bands fitted together share it equally.
+    total = time.perf_counter() - start
+    timer["other"] = max(total - sum(timer.values()), 0.0)
+    share = max(len(ready), 1)
+    for marker in done:
+        if "traceback" in marker:
+            continue  # already written
+        marker["started"] = started.isoformat(timespec="seconds")
+        marker["seconds"] = round(total / share, 3)
+        marker["stage_seconds"] = {stage: round(value / share, 3) for stage, value in timer.items()}
+        marker["worker_peak_gb"] = round(peak_memory_gb(), 2)
+        _write_json(_outputs(out_dir, name, marker["band"])[2], marker)
     return done
 
 
@@ -344,6 +385,7 @@ def _bundle_recipe(path):
 def _run_target(name, window, job):
     """All bands of one target. Never raises for a failed fit. Returns [(action, marker)]."""
     out_dir, bundle = pathlib.Path(job["out_dir"]), pathlib.Path(job["bundles"]) / f"{name}.h5"
+    start = time.perf_counter()
     results = []
     # Bands with a joint position are one unit of work: all are current, or all are fitted again.
     groups = [list(job["bands"])] if job["fit_position"] == "joint" else [[band] for band in job["bands"]]
@@ -365,14 +407,22 @@ def _run_target(name, window, job):
     except Exception as e:
         return results + [("failed", _failure(name, band, window, job, f"{type(e).__name__}: {e}",
                                               traceback.format_exc())) for group in groups for band in group]
+    read_seconds = (time.perf_counter() - start) / len(groups)
     for group in groups:
         try:
-            markers = _fit_group(stampset, name, group, window, out_dir, job)
+            markers = _fit_group(stampset, name, group, window, out_dir, job, read_seconds)
         except Exception as e:
             markers = [_failure(name, band, window, job, f"{type(e).__name__}: {e}", traceback.format_exc())
                        for band in group]
         results += [(marker["status"], marker) for marker in markers]
     return results
+
+
+_worker_job = None  # set before the workers are forked, so that it is not sent with every task
+
+
+def _run_in_worker(name, window):
+    return _run_target(name, window, _worker_job)
 
 
 def _run_pool(tasks, job, workers):
@@ -381,11 +431,14 @@ def _run_pool(tasks, job, workers):
     A worker that is killed (e.g. out of memory) takes the whole pool down, so the targets left over are then run one
     at a time, each in a pool of its own, and only a target that kills its own worker is recorded as failed.
     """
+    global _worker_job
+    _worker_job = job
     context = multiprocessing.get_context("fork")
     left = dict(tasks)
     try:
         with ProcessPoolExecutor(workers, mp_context=context) as pool:
-            futures = {pool.submit(_run_target, name, window, job): name for name, window in tasks}
+            futures = {pool.submit(_run_in_worker, name, window): name for name, window in tasks}
+            _log(f"fit_batch: pool of {workers} workers is up")
             for future in as_completed(futures):
                 result = future.result()
                 del left[futures[future]]
@@ -394,7 +447,7 @@ def _run_pool(tasks, job, workers):
         for name, window in left.items():
             try:
                 with ProcessPoolExecutor(1, mp_context=context) as pool:
-                    result = pool.submit(_run_target, name, window, job).result()
+                    result = pool.submit(_run_in_worker, name, window).result()
             except BrokenProcessPool:
                 result = [("failed", _failure(name, band, window, job, "the worker process died"))
                           for band in job["bands"]]
@@ -468,6 +521,11 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
            "position_bands": "".join(sorted(bands)) if fit_position == "joint" else "",
            "truth": fake_truth if fake_truth is None or isinstance(fake_truth, FakeTruth) else FakeTruth(fake_truth)}
 
+    preload(config)
+    if progress is not None:
+        progress(f"{datetime.datetime.now().isoformat(timespec='seconds')} fit_batch: ready, {len(names)} targets for "
+                 f"{workers} workers")
+
     tasks = [(name, lookup.get(name)) for name in names]
     results = _run_pool(tasks, job, workers) if workers > 1 else (_run_target(*task, job) for task in tasks)
     rows = []
@@ -503,6 +561,9 @@ def describe(results):
     if len(seconds):
         lines.append(f"seconds per fit: median {seconds.median():.2f}, largest {seconds.max():.2f}, "
                      f"total {seconds.sum():.1f}")
+        stages = pd.DataFrame(list(results.loc[results["action"] == "done", "stage_seconds"])).sum()
+        lines.append("share of the time: " + ", ".join(f"{stage} {value / stages.sum():.0%}" for stage, value
+                                                       in stages.sort_values(ascending=False).items()))
     failed = results[results["action"] == "failed"]
     lines += [f"  FAILED {r['name']} {r['band']}: {r['message']}" for r in failed.head(20).to_dict("records")]
     if len(failed) > 20:
@@ -535,6 +596,7 @@ def main(argv=None):
     parser.add_argument("--min-anchor-epochs", type=int, default=5, help="usable epochs outside the window")
     parser.add_argument("--min-star-epochs", type=int, default=1)
     args = parser.parse_args(argv)
+    _log("fit_batch: imports done, reading windows and fake truth")
 
     names = None
     if args.names_file:
