@@ -26,9 +26,24 @@ The source shines from on_start to on_end. The window of the fit, (mjd_start, mj
 `window_pad_days`, so that it holds nights without light as the windows of real supernovae do (campari.decam.windows
 pads by 60 d before and 200 d after the detected light). The true flux outside the window is exactly 0.
 
+Sites
+-----
+For a sample of isolated supernovae (DEBASS), each with its own few exposures, `build_site_plan` plans around every
+supernova instead of over a wide field. Three more kinds of position put fakes where such supernovae are, on bright
+extended galaxies:
+
+mirror    On the supernova's own host, on the ellipse of the light profile that goes through the supernova: the same
+          surface brightness on another side of the nucleus.
+twin      On another galaxy near the supernova, where its surface brightness equals that at the supernova.
+bright    On a galaxy, the supernova's host included, at a surface brightness drawn from `bright_sb_range`.
+
+The source shines during the supernova's run of science epochs, and the window of the fit is the supernova's own, so
+that the same exposures anchor the scene. SiteConfig holds the settings.
+
 Command line::
 
     python -m campari.decam.fakes --exposures exposures.csv --avoid targets_all.csv --out-dir plan --seed 1
+    python -m campari.decam.fakes --sites sites.csv --pairs pairs.csv --avoid targets_real.csv --out-dir plan --seed 1
 """
 
 import argparse
@@ -82,6 +97,31 @@ class FakeConfig:
     star_g_max: float = 16.0
     excluded_detectors: tuple = ("S7", "S30", "N30")
     n_reference: int = 5              # exposures per field whose CCD footprints a position must satisfy
+
+
+@dataclasses.dataclass(frozen=True)
+class SiteConfig(FakeConfig):
+    """Settings of a plan made per supernova (build_site_plan). Numbers of fakes are per site."""
+
+    n_host: int = 3
+    n_blank: int = 2
+    n_gradient: int = 3
+    n_mirror: int = 3
+    n_twin: int = 4                   # plus the mirror positions that could not be placed
+    n_bright: int = 4
+    mag_range: tuple = (15.5, 22.0)
+    faint_weight: float = 1.5
+    transplant_mag_min: float = 17.5  # brighter fakes rarely find an unsaturated donor star, and are model fakes
+    host_mag_range: tuple = (14.0, 21.0)
+    gradient_mag_range: tuple = (13.0, 18.0)
+    bright_sb_range: tuple = (18.0, 21.0)     # r mag / arcsec^2
+    sb_tolerance: float = 0.4         # largest difference between the wanted and the model surface brightness
+    galaxy_min_radius: float = 1.0    # arcsec, half-light radius of galaxies for twin and bright positions
+    reach: float = 400.0              # largest distance from the supernova
+    fake_separation: float = 10.0
+    supernova_separation: float = 8.0         # mirror, twin and bright; the others keep target_separation
+    window_margin_days: float = 1.0   # the source is dark this close to the ends of the window
+    min_coverage: tuple = (0.7, 0.5)  # share of the exposures in the window, and of the anchors, that hold a position
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -272,6 +312,54 @@ class Footprint:
         return ok
 
 
+class SiteFootprint:
+    """The CCD areas that the exposures of one supernova put around it.
+
+    Every DECam CCD has x towards south and y towards east, at 0.263 arcsec per pixel, to about 5 pixels over the
+    distances used here. The pixel positions of the supernova alone therefore say where any place near it falls.
+    """
+
+    PIXEL, SHAPE = 0.263, (2046, 4094)            # x, y
+
+    def __init__(self, ra, dec, x, y, in_window, min_coverage):
+        """x, y : 0-based position of the supernova in each exposure; in_window : exposure inside the light window"""
+        self.ra, self.dec = float(ra), float(dec)
+        self.x, self.y = np.asarray(x, float), np.asarray(y, float)
+        self.in_window = np.asarray(in_window, bool)
+        self.min_coverage = min_coverage
+
+    def coverage(self, ra, dec, margin_px):
+        """Shares of the exposures in the window, and of the anchors, with a position on the supernova's CCD."""
+        east, north = TangentPlane(self.ra, self.dec).forward(np.atleast_1d(ra), np.atleast_1d(dec))
+        x = self.x[None, :] - north[:, None] / self.PIXEL
+        y = self.y[None, :] + east[:, None] / self.PIXEL
+        on = ((x >= margin_px) & (x <= self.SHAPE[0] - 1 - margin_px)
+              & (y >= margin_px) & (y <= self.SHAPE[1] - 1 - margin_px))
+        return tuple(on[:, rows].mean(axis=1) if rows.any() else np.ones(len(on))
+                     for rows in (self.in_window, ~self.in_window))
+
+    def contains(self, ra, dec, margin_px):
+        window, anchors = self.coverage(ra, dec, margin_px)
+        return (window >= self.min_coverage[0]) & (anchors >= self.min_coverage[1])
+
+
+def ellipse(e1, e2):
+    """(axis ratio, position angle in radians) of Legacy Survey ellipticity components."""
+    e = np.clip(np.hypot(e1, e2), 0, 0.99)
+    return (1 - e) / (1 + e), 0.5 * np.arctan2(e2, e1)
+
+
+def to_major_minor(east, north, axis_ratio, pa):
+    """Components along the major axis and along the minor axis, the latter stretched by 1 / axis_ratio."""
+    return east * np.sin(pa) + north * np.cos(pa), (east * np.cos(pa) - north * np.sin(pa)) / axis_ratio
+
+
+def from_major_minor(major, minor, axis_ratio, pa):
+    """Inverse of to_major_minor."""
+    minor = minor * axis_ratio
+    return major * np.sin(pa) + minor * np.cos(pa), major * np.cos(pa) - minor * np.sin(pa)
+
+
 def draw_profile_offsets(rng, radius, e1, e2, sersic, max_radii=4.0):
     """Offsets (east, north) and elliptical radius drawn from Sersic light profiles.
 
@@ -292,11 +380,57 @@ def draw_profile_offsets(rng, radius, e1, e2, sersic, max_radii=4.0):
     return major * np.sin(pa) + minor * np.cos(pa), major * np.cos(pa) - minor * np.sin(pa), scaled
 
 
+def _sersic_scale(flux, radius, axis_ratio, n):
+    """(b_n, surface brightness at the half-light radius, flux units per arcsec^2)."""
+    from scipy.special import gamma, gammaincinv
+
+    b = gammaincinv(2 * n, 0.5)
+    return b, flux / (2 * np.pi * n * np.exp(b) * b ** (-2 * n) * gamma(2 * n) * axis_ratio * radius ** 2)
+
+
+def surface_brightness(sources, xy, points, smear=0.5):
+    """Model r surface brightness (mag / arcsec^2) of all extended sources at tangent-plane points; inf without any.
+
+    sources : table of load_sources, with tangent-plane positions xy in arcsec
+    smear : Gaussian sigma in arcsec that stands for the seeing
+    """
+    use = np.flatnonzero((sources["sersic"] > 0) & (sources["radius"] > 0) & (sources["flux"] > 0))
+    s, centre = sources.iloc[use], xy[use]
+    axis_ratio, pa = ellipse(s["e1"].to_numpy(float), s["e2"].to_numpy(float))
+    radius, n = s["radius"].to_numpy(float), np.clip(s["sersic"].to_numpy(float), 0.5, 6.0)
+    b, scale = _sersic_scale(s["flux"].to_numpy(float), radius, axis_ratio, n)
+    # Gaussian quadrature: rings of equal weight.
+    ring = smear * np.sqrt(-2 * np.log(1 - (np.arange(4) + 0.5) / 4))
+    angle = np.arange(8) * np.pi / 4
+    de, dn = (ring[:, None] * np.cos(angle)).ravel(), (ring[:, None] * np.sin(angle)).ravel()
+    total = np.zeros(len(points))
+    for k, (e, m) in enumerate(points):
+        near = np.hypot(centre[:, 0] - e, centre[:, 1] - m) < 5 + 12 * radius
+        a, c = to_major_minor(e + de[:, None] - centre[near, 0], m + dn[:, None] - centre[near, 1], axis_ratio[near],
+                              pa[near])
+        r = np.maximum(np.hypot(a, c), 0.05) / radius[near]
+        total[k] = (scale[near] * np.exp(-b[near] * (r ** (1 / n[near]) - 1))).sum() / len(de)
+    with np.errstate(divide="ignore"):
+        return 22.5 - 2.5 * np.log10(total)
+
+
+def radius_of_brightness(sources, mag):
+    """Elliptical radius, in half-light radii, at which each galaxy's own profile has the given brightness, or NaN."""
+    axis_ratio, _ = ellipse(sources["e1"].to_numpy(float), sources["e2"].to_numpy(float))
+    n = np.clip(sources["sersic"].to_numpy(float), 0.5, 6.0)
+    b, scale = _sersic_scale(sources["flux"].to_numpy(float), sources["radius"].to_numpy(float), axis_ratio, n)
+    inner = 1 - np.log(10 ** (0.4 * (22.5 - np.asarray(mag, float))) / scale) / b
+    return np.where(inner >= 0, np.maximum(inner, 0) ** n, np.nan)      # NaN: the centre is fainter than that
+
+
 # ----------------------------------------------------------------------------------------------------
 # Catalogues
 # ----------------------------------------------------------------------------------------------------
-def load_sources(ra, dec, radius_deg):
-    """Every Legacy Survey DR11 source in a cone, with r magnitude, Sersic index and a flag for usable hosts."""
+def load_sources(ra, dec, radius_deg, bad_bits=LS_BAD_BITS):
+    """Every Legacy Survey DR11 source in a cone, with r magnitude, Sersic index and a flag for usable hosts.
+
+    Sources with any of the MASKBITS `bad_bits` are not usable as hosts.
+    """
     from decam_cosmology.calibration import catalogs as cat
 
     raw = cat.read_cone(cat.root_path() / cat.LS11_CATALOG_RELATIVE, LS_COLUMNS, ra, dec, radius_deg, "RA", "DEC")
@@ -309,7 +443,7 @@ def load_sources(ra, dec, radius_deg):
     n = np.array([SERSIC_INDEX.get(k, np.nan) for k in kind])
     n = np.where(kind == "SER", raw["SERSIC"].to_numpy(float), n)
     size = raw["SHAPE_R"].to_numpy(float)
-    host = np.isfinite(n) & (n > 0.3) & (size > 0) & ((raw["MASKBITS"].to_numpy(np.int64) & LS_BAD_BITS) == 0)
+    host = np.isfinite(n) & (n > 0.3) & (size > 0) & ((raw["MASKBITS"].to_numpy(np.int64) & bad_bits) == 0)
     ids = [f"{r}:{b}:{o}" for r, b, o in zip(raw["RELEASE"], raw["BRICKID"], raw["OBJID"])]
     return pd.DataFrame({
         "id": ids, "ra": raw["RA"].to_numpy(float), "dec": raw["DEC"].to_numpy(float), "flux": flux, "mag": mag,
@@ -387,10 +521,13 @@ class _Sky:
         return np.array(kept, int)
 
 
-def draw_positions(rng, footprint, sources, stars, avoid, config, radius_deg):
-    """Positions of the fakes of one field: ra, dec, position kind and the host they sit on."""
-    sky = _Sky(footprint, sources, stars, avoid, config)
-    parts = []
+def draw_positions(rng, footprint, sources, stars, avoid, config, radius_deg, sky=None, used=()):
+    """Positions of the fakes of one field: ra, dec, position kind and the host they sit on.
+
+    sky, used : for a field that already has some fakes, the _Sky that holds them and the galaxies they sit on
+    """
+    sky = _Sky(footprint, sources, stars, avoid, config) if sky is None else sky
+    parts, used = [], set(used)
 
     def add(kind, xy, limit, host=None, offset=None, offset_radii=None):
         kept = sky.take(xy, limit)
@@ -415,7 +552,8 @@ def draw_positions(rng, footprint, sources, stars, avoid, config, radius_deg):
 
     # The controlled set comes first: bright galaxies are few.
     if config.n_gradient:
-        host = ranked_hosts(config.gradient_mag_range, False).iloc[:20 * config.n_gradient]
+        host = ranked_hosts(config.gradient_mag_range, False)
+        host = host[~host["id"].isin(used)].iloc[:20 * config.n_gradient]
         offset = np.resize(np.asarray(config.gradient_offsets, float), len(host))
         angle = rng.uniform(0, 2 * np.pi, len(host))
         xy = (np.column_stack(sky.plane.forward(host["ra"], host["dec"]))
@@ -427,7 +565,7 @@ def draw_positions(rng, footprint, sources, stars, avoid, config, radius_deg):
         order = np.lexsort((offset, turn))
         host, offset, xy = host.iloc[order], offset[order], xy[order]
         add("gradient", xy, config.n_gradient, host, offset, offset / host["radius"].to_numpy())
-    used = set(parts[0]["host_id"]) if parts else set()
+    used |= set(parts[0]["host_id"]) if parts else set()
 
     if config.n_host:
         host = ranked_hosts(config.host_mag_range, True)
@@ -516,23 +654,213 @@ def build_plan(exposures, avoid, config=None, seed=0, radius_deg=1.05):
     return FakePlan(pd.concat(parts, ignore_index=True), int(seed), settings)
 
 
+# ----------------------------------------------------------------------------------------------------
+# Plans per supernova
+# ----------------------------------------------------------------------------------------------------
+# Many supernova hosts are in the Legacy Survey's mask of large galaxies, so its bit GALAXY is allowed here.
+SITE_BAD_BITS = LS_BAD_BITS & ~0x1000
+SITE_COLUMNS = ("name", "field", "ra", "dec", "run_start", "run_end", "mjd_start", "mjd_end")
+
+
+def _site_positions(rng, footprint, sources, stars, avoid, site, config):
+    """Positions around one supernova: columns of draw_positions, and the model surface brightness there."""
+    sky = _Sky(footprint, sources, stars, avoid, config)
+    source_xy = sky.sources.reshape(-1, 2)
+    sb_here = float(surface_brightness(sources, source_xy, np.zeros((1, 2)))[0])
+    table = sources.assign(row=np.arange(len(sources)))
+    parts, used = [], set()
+
+    own, own_id = table.iloc[:0], ""
+    if np.isfinite(site.get("host_ra", np.nan)):
+        distance = np.hypot(*(source_xy - np.array(sky.plane.forward(site["host_ra"], site["host_dec"]))).T)
+        if distance.min() < 1.0:
+            own = table.iloc[[int(np.argmin(distance))]]
+            own_id = own["id"].iloc[0]
+
+    def add(kind, xy, limit, host, scaled, wanted):
+        """Accept positions in order, at most one per galaxy, except on the supernova's host. Returns their number."""
+        distance = np.hypot(*xy.T)
+        idx = np.flatnonzero((distance >= config.supernova_separation) & (distance <= config.reach))
+        idx = idx[sky.usable(xy[idx])] if len(idx) else idx
+        sb = surface_brightness(sources, source_xy, xy[idx])
+        idx = idx[np.abs(sb - np.broadcast_to(wanted, len(xy))[idx]) <= config.sb_tolerance]
+        n = 0
+        for k in idx:
+            h = host.iloc[k]
+            if n == limit:
+                break
+            if (h["id"] in used and h["id"] != own_id) or not len(sky.take(xy[k:k + 1], 1)):
+                continue
+            used.add(h["id"])
+            n += 1
+            ra, dec = sky.plane.inverse(*xy[k])
+            parts.append({
+                "ra": float(ra), "dec": float(dec), "position": kind, "host_id": h["id"], "host_mag_r": h["mag"],
+                "host_radius": h["radius"], "host_sersic": h["sersic"],
+                "offset_arcsec": float(np.hypot(*(xy[k] - source_xy[h["row"]]))), "offset_radii": float(scaled[k])})
+        return n
+
+    n_mirror = 0
+    if len(own):
+        axis_ratio, pa = (float(v[0]) for v in ellipse(own["e1"].to_numpy(float), own["e2"].to_numpy(float)))
+        centre = source_xy[own["row"].iloc[0]]
+        major, minor = to_major_minor(*(-centre), axis_ratio, pa)
+        r, here = np.hypot(major, minor), np.arctan2(minor, major)
+        # The far side of the nucleus first, then the reflections in the two axes, then the rest of the ellipse.
+        phase = np.r_[here + np.pi, -here, np.pi - here, here + rng.permutation(np.arange(1, 24)) * np.pi / 12]
+        xy = centre + np.column_stack(from_major_minor(r * np.cos(phase), r * np.sin(phase), axis_ratio, pa))
+        n_mirror = add("mirror", xy, config.n_mirror, own.iloc[np.zeros(len(xy), int)],
+                       np.full(len(xy), r / own["radius"].iloc[0]), sb_here)
+
+    pool = table[table["host"] & (table["radius"] >= config.galaxy_min_radius)]
+
+    def on_isophotes(kind, limit, galaxies, wanted):
+        """Fakes at a wanted surface brightness of given galaxies, in random directions."""
+        scaled = radius_of_brightness(galaxies, wanted)
+        ok = scaled <= config.host_max_radii
+        galaxies, scaled, wanted = galaxies[ok], scaled[ok], wanted[ok]
+        axis_ratio, pa = ellipse(galaxies["e1"].to_numpy(float), galaxies["e2"].to_numpy(float))
+        phase, r = rng.uniform(0, 2 * np.pi, len(galaxies)), scaled * galaxies["radius"].to_numpy(float)
+        offset = np.column_stack(from_major_minor(r * np.cos(phase), r * np.sin(phase), axis_ratio, pa))
+        return add(kind, source_xy[galaxies["row"].to_numpy()] + offset, limit, galaxies, scaled, wanted)
+
+    if config.n_bright and len(pool):
+        # The supernova's host can take several. Among the others, large galaxies come first.
+        order = np.argsort(-pool["radius"].to_numpy() * rng.uniform(0.5, 1, len(pool)))
+        tries = pd.concat([own] * 30 + [pool.iloc[order]] * 6)
+        on_isophotes("bright", config.n_bright, tries, rng.uniform(*config.bright_sb_range, len(tries)))
+    if config.n_twin and len(pool) and np.isfinite(sb_here):
+        size = own["radius"].iloc[0] if len(own) else 3.0
+        order = np.argsort(np.abs(np.log(pool["radius"].to_numpy() / size)) + rng.uniform(0, 0.3, len(pool)))
+        tries = pd.concat([pool.iloc[order]] * 6)
+        on_isophotes("twin", config.n_twin + config.n_mirror - n_mirror, tries, np.full(len(tries), sb_here))
+
+    parts = [pd.DataFrame(parts)] if parts else []
+    # The other kinds keep the larger distance, from the supernova too.
+    own_place = pd.DataFrame({"ra": [site["ra"]], "dec": [site["dec"]]})
+    sky.avoid = _tree(sky.plane, pd.concat([avoid[["ra", "dec"]], own_place]))
+    parts.append(draw_positions(rng, footprint, sources, stars, avoid, config, config.reach / 3600, sky, used))
+    parts = [p for p in parts if len(p)]
+    if not parts:
+        return pd.DataFrame()
+    out = pd.concat(parts, ignore_index=True)
+    sb = surface_brightness(sources, source_xy, np.column_stack(sky.plane.forward(out["ra"], out["dec"])))
+    out["sb_model"] = np.minimum(sb, 99.0)        # 99: no galaxy near
+    out["sb_supernova"] = min(sb_here, 99.0)
+    return out
+
+
+def _tree(plane, table):
+    from scipy.spatial import cKDTree
+
+    return cKDTree(np.column_stack(plane.forward(table["ra"], table["dec"])).reshape(-1, 2))
+
+
+def make_site_table(positions, site, config, seed, start_index=0):
+    """Attach light curves and injection settings to the positions around one supernova."""
+    rng = np.random.default_rng([int(seed), 1, start_index])
+    n = len(positions)
+    positions = positions.iloc[rng.permutation(n)].reset_index(drop=True)
+    first, last = site["mjd_start"] + config.window_margin_days, site["mjd_end"] - config.window_margin_days
+    if not first < site["run_start"] <= site["run_end"] < last:
+        raise ValueError(f"{site['name']}: the science epochs do not lie inside the window")
+    curves = draw_lightcurves(rng, n, [(site["run_start"], site["run_end"])], config)
+    curves["t_rise"] = np.minimum(curves["t_rise"], curves["t0"] - first)
+    curves["t_fall"] = np.minimum(curves["t_fall"], last - curves["t0"])
+    transient = curves["lightcurve"] == "transient"
+    curves["on_start"] = np.where(transient, curves["t0"] - curves["t_rise"], np.maximum(curves["on_start"], first))
+    curves["on_end"] = np.where(transient, curves["t0"] + curves["t_fall"], np.minimum(curves["on_end"], last))
+    curves["mjd_start"], curves["mjd_end"] = float(site["mjd_start"]), float(site["mjd_end"])
+    transplant = (rng.uniform(size=n) < config.fraction_transplant) & (curves["mag_peak"] >= config.transplant_mag_min)
+    table = pd.concat([positions, curves], axis=1)
+    table["inject"] = np.where(transplant, "transplant", "model")
+    table["jitter_px"] = float(config.jitter_px)
+    table["psf_broaden"] = np.where(transplant, 0.0, float(config.psf_broaden))
+    table["field"], table["site"] = str(site["field"]), str(site["name"])
+    table.insert(0, "name", [f"FAKE_{site['field']}_{start_index + i:05d}" for i in range(n)])
+    return table
+
+
+def build_site_plan(sites, pairs, avoid, config=None, seed=0, progress=None):
+    """Plan with fakes around every supernova of a list.
+
+    Parameters
+    ----------
+    sites : one row per supernova with SITE_COLUMNS and optionally host_ra, host_dec. run_start and run_end are its first
+        and last science epoch, mjd_start and mjd_end the window of its fit
+    pairs : one row per supernova and exposure: name, x, y (0-based pixel position), det (CCD), in_window
+    avoid : target table of all real targets
+    progress : optional callable, given a line of text for every site
+
+    Sites without exposures, or without any Legacy Survey source around them, get no fakes.
+    """
+    config = config or SiteConfig()
+    missing = [c for c in SITE_COLUMNS if c not in sites]
+    if missing:
+        raise ValueError(f"sites: missing columns {missing}")
+    exposures = dict(tuple(pairs[~pairs["det"].isin(config.excluded_detectors)].groupby("name")))
+    avoid = avoid.reset_index(drop=True)[["name", "ra", "dec"]]
+    parts, index = [], 0
+    for number, site in enumerate(sites.sort_values("name").to_dict("records")):
+        if site["name"] not in exposures:
+            continue
+        rng = np.random.default_rng([int(seed), 0, number])
+        seen = exposures[site["name"]]
+        footprint = SiteFootprint(site["ra"], site["dec"], seen["x"], seen["y"], seen["in_window"], config.min_coverage)
+        others = pd.concat([avoid, *(p[["name", "ra", "dec"]] for p in parts)], ignore_index=True)
+        near = tg._separation(others["ra"], others["dec"], site["ra"], site["dec"]) < 0.5
+        others = others[near & (others["name"] != site["name"])].reset_index(drop=True)
+        sources = load_sources(site["ra"], site["dec"], config.reach / 3600 + 0.02, SITE_BAD_BITS)
+        if not len(sources):
+            continue
+        stars = load_bright_stars(site["ra"], site["dec"], config.reach / 3600 + 0.1, config.star_g_max)
+        stars = stars[~_is_nucleus(stars, sources)]
+        positions = _site_positions(rng, footprint, sources, stars, others, site, config)
+        if len(positions):
+            parts.append(make_site_table(positions, site, config, seed, index))
+            index += len(positions)
+        if progress is not None:
+            progress(f"{number + 1}/{len(sites)} {site['name']}: {len(positions)} fakes")
+    settings = json.loads(json.dumps(dataclasses.asdict(config)))
+    settings |= {"host_catalogue": "Legacy Survey DR11 south", "mode": "sites"}
+    return FakePlan(pd.concat(parts, ignore_index=True), int(seed), settings)
+
+
+def _is_nucleus(stars, sources, tolerance=1.5):
+    """True for Gaia sources that are the nuclei of extended Legacy Survey galaxies."""
+    big = sources[(sources["sersic"] > 0) & (sources["radius"] > 1.5)]
+    return np.array([len(big) > 0 and tg._separation(big["ra"], big["dec"], r, d).min() * 3600 < tolerance
+                     for r, d in zip(stars["ra"], stars["dec"])], bool)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m campari.decam.fakes", description=__doc__.split("\n")[0])
-    parser.add_argument("--exposures", required=True, help="exposure list (CSV)")
+    parser.add_argument("--exposures", help="exposure list (CSV): plan per field")
+    parser.add_argument("--sites", help="supernovae with their science epochs and windows (CSV): plan per supernova")
+    parser.add_argument("--pairs", help="with --sites: position of each supernova in its exposures (CSV)")
     parser.add_argument("--avoid", required=True, help="target list of the real targets (CSV)")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--settings", help="YAML file overriding FakeConfig fields")
+    parser.add_argument("--settings", help="YAML file overriding fields of FakeConfig, or of SiteConfig with --sites")
     args = parser.parse_args(argv)
+    if (args.exposures is None) == (args.sites is None) or (args.sites is None) != (args.pairs is None):
+        parser.error("give either --exposures, or --sites and --pairs")
     options = {}
     if args.settings:
         import yaml
 
         options = yaml.safe_load(pathlib.Path(args.settings).read_text()) or {}
     options = {k: tuple(v) if isinstance(v, list) else v for k, v in options.items()}
-    plan = build_plan(tg.read_exposures(args.exposures), tg.read_targets(args.avoid), FakeConfig(**options), args.seed)
+    avoid = tg.read_targets(args.avoid)
+    if args.sites:
+        pairs = pd.read_csv(args.pairs, usecols=["name", "x", "y", "det", "in_window"], dtype={"name": str})
+        plan = build_site_plan(pd.read_csv(args.sites, dtype={"name": str, "field": str}), pairs, avoid,
+                               SiteConfig(**options), args.seed, lambda line: print(line, flush=True))
+    else:
+        plan = build_plan(tg.read_exposures(args.exposures), avoid, FakeConfig(**options), args.seed)
     paths = plan.write(args.out_dir)
-    print(plan.table.groupby(["field", "position", "inject", "lightcurve"]).size().to_string())
+    groups = ["position", "inject", "lightcurve"]
+    print(plan.table.groupby(groups if args.sites else ["field", *groups]).size().to_string())
     print(f"plan {plan.digest}:", *paths)
 
 

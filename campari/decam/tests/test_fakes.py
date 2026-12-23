@@ -153,3 +153,98 @@ def test_exposure_dates_and_seasons():
     mjd = fk.exposure_mjds(table)
     np.testing.assert_allclose(mjd, [56536.25712, 56567.2, 56902.2])
     assert fk.observing_seasons(mjd) == [(mjd[0], mjd[1]), (mjd[2], mjd[2])]
+
+
+# ----------------------------------------------------------------------------------------------------
+# Plans per supernova
+# ----------------------------------------------------------------------------------------------------
+SITE = {"name": "2024abc", "field": "D2024abc", "ra": 150.0, "dec": -20.0, "run_start": 60300.0, "run_end": 60340.0,
+        "mjd_start": 60240.0, "mjd_end": 60515.0}
+
+
+@pytest.fixture(scope="module")
+def site():
+    """A supernova 7 arcsec from the nucleus of a large galaxy, with other galaxies around it."""
+    rng = np.random.default_rng(3)
+    plane = fk.TangentPlane(SITE["ra"], SITE["dec"])
+    n = 120
+    host_ra, host_dec = plane.inverse(5.0, 5.0)
+    ra, dec = plane.inverse(rng.uniform(-300, 300, n), rng.uniform(-300, 300, n))
+    mag = np.r_[14.5, rng.uniform(14.5, 21, n)]
+    sources = pd.DataFrame({
+        "id": [f"g{i}" for i in range(n + 1)], "ra": np.r_[host_ra, ra], "dec": np.r_[host_dec, dec],
+        "flux": 10 ** (0.4 * (22.5 - mag)), "mag": mag, "radius": np.r_[8.0, 0.5 + 10 ** (0.2 * (17 - mag[1:]))],
+        "e1": 0.2, "e2": -0.1, "sersic": 1.0, "host": True})
+    pairs = pd.DataFrame({"name": SITE["name"], "x": np.r_[np.full(9, 1000.0), 1200.0], "y": 2000.0, "det": "N4",
+                          "in_window": np.arange(10) < 5})
+    return SITE | {"host_ra": float(host_ra), "host_dec": float(host_dec)}, sources, pairs
+
+
+@pytest.fixture(scope="module")
+def site_plan(site):
+    row, sources, pairs = site
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fk, "load_sources", lambda *a: sources)
+        patch.setattr(fk, "load_bright_stars", lambda *a: pd.DataFrame({"ra": [], "dec": [], "clear": []}, dtype=float))
+        plane = fk.TangentPlane(row["ra"], row["dec"])
+        avoid = target_table(*plane.inverse(np.array([0.0, 60.0]), np.array([0.0, 0.0])))
+        avoid["name"] = [row["name"], "STAR"]
+        return fk.build_site_plan(pd.DataFrame([row]), pairs, avoid, seed=5)
+
+
+def test_ellipse_components_round_trip():
+    q, pa = fk.ellipse(0.2, -0.1)
+    east, north = fk.from_major_minor(*fk.to_major_minor(3.0, -2.0, q, pa), q, pa)
+    np.testing.assert_allclose([east, north], [3.0, -2.0])
+
+
+def test_surface_brightness_inverts_and_integrates():
+    source = pd.DataFrame({"flux": [100.0], "radius": [4.0], "e1": [0.0], "e2": [0.0], "sersic": [1.0]})
+    assert np.isnan(fk.radius_of_brightness(source, [18.0])[0])      # brighter than its centre
+    for mag in (22.0, 24.0):
+        r = float(fk.radius_of_brightness(source, [mag])[0]) * 4.0
+        np.testing.assert_allclose(fk.surface_brightness(source, np.zeros((1, 2)), [(r, 0.0)], smear=1e-3), mag, atol=1e-3)
+    r = np.arange(0.05, 60, 0.1)
+    light = 10 ** (0.4 * (22.5 - fk.surface_brightness(source, np.zeros((1, 2)), [(v, 0.0) for v in r], smear=1e-3)))
+    np.testing.assert_allclose((light * 2 * np.pi * r * 0.1).sum(), 100.0, rtol=0.01)
+    assert np.isposinf(fk.surface_brightness(source, np.zeros((1, 2)), [(500.0, 0.0)]))
+
+
+def test_site_footprint_follows_the_ccd():
+    plane = fk.TangentPlane(150.0, -20.0)
+    # Supernova 100 px from the low-x edge (north) and mid-way in y.
+    foot = fk.SiteFootprint(150.0, -20.0, [100.0, 100.0], [2000.0, 2000.0], [True, False], (0.7, 0.5))
+    ra, dec = plane.inverse(np.array([0.0, 0.0, 400.0, 600.0]), np.array([20.0, -100.0, 0.0, 0.0]))
+    assert foot.contains(ra, dec, 50).tolist() == [False, True, True, False]
+
+
+def test_site_fakes_sit_where_they_should(site, site_plan):
+    row, _, _ = site
+    config, table = fk.SiteConfig(), site_plan.table
+    count = table["position"].value_counts()
+    assert count["mirror"] == config.n_mirror and count["bright"] == config.n_bright and count["twin"] == config.n_twin
+    from_sn = tg._separation(table["ra"], table["dec"], row["ra"], row["dec"]) * 3600
+    close = table["position"].isin(["mirror", "twin", "bright"])
+    assert from_sn[close].min() >= config.supernova_separation - 0.01
+    assert from_sn[~close].min() >= config.target_separation - 0.01
+    sep = np.array([tg._separation(table["ra"], table["dec"], r, d) for r, d in zip(table["ra"], table["dec"])]) * 3600
+    assert sep[~np.eye(len(table), dtype=bool)].min() >= config.fake_separation - 0.01
+    matched = table[table["position"].isin(["mirror", "twin"])]
+    assert (matched["sb_model"] - matched["sb_supernova"]).abs().max() <= config.sb_tolerance
+    assert (table.loc[table["position"] == "mirror", "host_id"] == "g0").all()
+    bright = table.loc[table["position"] == "bright", "sb_model"]
+    assert bright.between(config.bright_sb_range[0] - 0.4, config.bright_sb_range[1] + 0.4).all()
+
+
+def test_site_light_curves_stay_in_the_window(site, site_plan):
+    row, table = site[0], site_plan.table
+    assert (table["mjd_start"] == row["mjd_start"]).all() and (table["mjd_end"] == row["mjd_end"]).all()
+    assert (table["on_start"] > row["mjd_start"]).all() and (table["on_end"] < row["mjd_end"]).all()
+    assert table["t0"].between(row["run_start"], row["run_end"]).all()
+    names = table["name"].to_numpy()
+    for outside in (row["mjd_start"], row["mjd_end"]):
+        assert np.isposinf(fk.fake_magnitudes(site_plan, names, outside, "r")).all()
+    assert np.isfinite(fk.fake_magnitudes(site_plan, names, table["t0"].to_numpy(), "r")).all()
+    assert (table.loc[table["inject"] == "transplant", "mag_peak"] >= fk.SiteConfig().transplant_mag_min).all()
+    with pytest.raises(ValueError):
+        fk.make_site_table(table.iloc[:3], row | {"run_end": 60600.0}, fk.SiteConfig(), 1)

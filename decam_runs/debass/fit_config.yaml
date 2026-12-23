@@ -1,0 +1,109 @@
+# campari configuration for the DEBASS fits. Derived from campari/decam/decam_config.yaml at commit 15d1c1d.
+#
+# STARTING VALUES, to be confirmed on the DEBASS fakes and blank positions, never on supernova fluxes.
+# Differences from the packaged file:
+#   cutout_size 33 -> 45, subsize 33 -> 45   DEBASS hosts are larger than the DES cutout (median half-light radius 26 px).
+#       The grid must hold the host light that seeing carries into the weighted pixels from outside. On simulated stamps
+#       of ten real hosts this cuts the flux error of the scene model by 1.6 to 6 on the smooth ones (it was below
+#       0.3 mmag at r = 19 already) and does not help next to a bright nucleus. Costs twice the time.
+#   reject.enabled false -> true             few anchors: a single bad one offsets a whole light curve
+#   error_model.enabled false -> true        on the rehearsal's fakes (three fields) hosts brighter than 21 mag/arcsec^2
+#       needed it. Its constants are the packaged ones, measured on DES exposures. Measure them on DEBASS, where 15 s
+#       exposures register worse, before relying on the errors of supernovae near a bright nucleus.
+# Unchanged on purpose: cutoff 13 px, which must equal the staging recipe's r_fit, and spacing 1.5 px (0.75 to 2.0 px
+# were indistinguishable on the DES fakes).
+#
+# fit_batch options that go with it (fit_debass.sbatch): --fit-position joint --min-epochs 5 --min-anchor-epochs 2
+#   Joint position: a DEBASS band has about ten supernova epochs, some have three.
+#   Limits: of 2012 (supernova, band) with SFFT science epochs, 29 (26 supernovae) have fewer than two anchors and 6 more
+#   fewer than five epochs. Those are not fitted. 92 more bands have exactly two anchors: they are fitted, and should be
+#   judged separately (n_anchor in the markers). A limit of 3 would lose 121 bands of 92 supernovae, the default of 5
+#   547 bands of 265.
+#
+
+photometry:
+  campari:
+    pixel_scale: 0.263   # arcsec/pixel
+    cutout_size: 45      # see above. Native pixels, odd
+    initial_flux_guess: 0
+    fetch_SED: false
+    use_roman: false
+    weighting: true
+    make_initial_guess: true
+    method: lsqr
+    solver: block        # "dense" builds the full design matrix: small problems only
+    # Both change supernova fluxes on fine grids. Set them on injected fakes in real images.
+    solver_options:
+      rcond: null        # relative eigenvalue cut of the scene solution. null is the solver's own, about 1e-12
+      smoothness: 0.0    # curvature penalty on the scene, 1 / (flux at zeropoint 31.4 per px^4)^2. 0 is none
+    pixel: false
+    subtract_background_method: fit
+    use_real_images: true
+    print_memory_usage: false
+    preplot_cutouts: false
+    postplot_cutouts: false
+    save_memory_file_name: "None"
+
+    psf:
+      galaxy_class: PSFExGridPSF
+      transient_class: PSFExGridPSF
+      galaxy_kwargs: []
+      transient_kwargs: []
+
+    grid_options:
+      type: regular
+      percentiles: []
+      spacing: 1.5       # see above. Native pixels
+      subsize: 45        # see above. Grid width in pixels, at most cutout_size: reaches 9.5 px past the cutoff radius
+      turn_grid_off: false
+      gaussian_var: -1   # Gaussian weighting off
+      cutoff: 13         # radius in pixels; must equal r_fit of the staging recipe
+      error_floor: null
+
+    decam:
+      # Only for bundles that do not record how their zeropoints were measured. Otherwise the bundle's own stamp mode
+      # and DQ rule are used, and grid_options.cutoff must equal its fit radius.
+      # stamp_mode null means the package default (DEFAULT_PHOT_STAMP).
+      stamp_mode: null
+      ignored_dq_codes: [7]   # every other nonzero CP code makes a pixel bad
+      # Used only when the position is fitted (fit_batch --fit-position). See campari/decam/position.py for the reasons.
+      position:
+        prior_sigma_px: 1.0
+        max_offset_px: 2.0
+        min_total_snr: 15.0
+        min_epochs: 3
+        max_sigma_px: 0.3
+      # Rejection of bad pixels and epochs from the fit's own residuals, see campari/decam/reject.py for the method.
+      reject:
+        enabled: true
+        model_error: 0.054        # PSF-model error, fraction of the local flux. Measured on calibration stars
+        position_error_px: 0.3    # assumed error of the input position, if it is not fitted
+        seed_sigma: 5.0
+        grow_sigma: 3.0
+        max_chi2: 1.5
+        max_bad_fraction: 0.3
+        max_core_loss: 0.2
+        max_epoch_fraction: 0.3
+        max_touched_fraction: 0.5
+      # Errors beyond the epoch's own sky and photon noise, see campari/decam/errors.py.
+      error_model:
+        enabled: true
+        # Registration error per axis in pixels: median over targets, and scatter between them (of its logarithm). Each
+        # target's own epochs without supernova then decide.
+        registration_px: {g: 0.053, r: 0.025, i: 0.025, z: 0.025}
+        registration_spread: 0.39
+        host_scale: 0.003        # error of an epoch's flux scale at the target, applied to the host light
+        host_scale_days: 15      # epochs this close share that error (correlation exp(-dt / days))
+        scene: true
+        # Epoch-to-epoch repeatability floor of stars, to add to the flux errors, e.g. {g: 6, r: 6, i: 6, z: 6}.
+        # null is off
+        flux_floor_mmag: null
+        provenance: >-
+          Epochs outside the fit windows of 246 fake object-bands (host 19 to 25 mag/arcsec^2) of the smoke_fakes run,
+          2026-12-23. Fake fluxes were not used. riz 0.0252 +- 0.0010 px from 231 object-bands, g from 15 only,
+          host_scale 0.0031 +- 0.0004.
+
+  campari_io:
+    # campari.plotting reads debug_dir on import. Nothing is written there unless a debug plot is asked for.
+    debug_dir: "."
+    output_dir: "."

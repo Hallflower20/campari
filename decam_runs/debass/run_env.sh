@@ -1,0 +1,54 @@
+# Settings of the DEBASS run area, for the stage, merge, fit and gates jobs. Source, do not execute.
+# The pilot's scripts do the work (stage_env.sh, merge_run.sh, fit_run.sh); this file gives them the DEBASS paths.
+#
+# Snapshot of the campari package (decam_runs/make_snapshot.sh). It must know every key of recipe.yaml, and all steps of
+# one run must use snapshots that give the same recipe id.
+CAMPARI_SNAPSHOT_NAME=${DEBASS_SNAPSHOT:-campari-4c998c44}
+DEBASS=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/debass
+PILOT_SCRIPTS=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/pilot_s1_c3
+source "$PILOT_SCRIPTS/stage_env.sh"
+unset PILOT EXPECTED_RECIPE OUT_DIR LOG_DIR            # the pilot's own; nothing below may fall back on them
+PYTHON=("$E/bin/python" -s -P)
+
+RUN=${DEBASS_RUN:-/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/debass}
+AREA=debass BASE=$RUN
+SHARDS=$RUN/shards INDEX=$RUN/index.npz BUNDLES=$RUN/bundles FITS=$RUN/fits LOGS=$RUN/logs
+TRUTH=$RUN/faketruth.parquet
+TARGETS=$DEBASS/targets_all.csv
+TARGET_LISTS=("$TARGETS")
+WINDOW_TABLES=("$DEBASS/windows_real.csv" "$DEBASS/fakes/windows_fake.csv")
+FAKE_PLAN=$DEBASS/fakes
+RECIPE=$DEBASS/recipe.yaml
+FIT_CONFIG=$DEBASS/fit_config.yaml
+
+# The exposure list is kept compressed in the repository. The driver needs plain CSV: a node-local copy.
+unpack_exposures() {
+    EXPOSURES=$(mktemp -d /tmp/debass_lists.XXXXXX)/exposures_run.csv
+    EXPOSURE_LIST=$EXPOSURES
+    gzip -dc "$DEBASS/exposures_run.csv.gz" > "$EXPOSURES" && [ -s "$EXPOSURES" ] ||
+        { echo "cannot unpack $DEBASS/exposures_run.csv.gz" >&2; return 2; }
+    trap 'rm -rf "$(dirname "$EXPOSURES")"' EXIT
+}
+
+# Sets EXPECTED_RECIPE to the id of recipe.yaml under this snapshot. The first staging job records it in the run area;
+# a later one refuses to start if recipe or snapshot have changed since. (Move RECIPE_ID away to start over.)
+expected_recipe() {
+    [ -s "$RECIPE" ] || { echo "no recipe $RECIPE" >&2; return 2; }
+    [ -d "$CAMPARI_SNAPSHOT/campari" ] || { echo "no snapshot $CAMPARI_SNAPSHOT" >&2; return 2; }
+    EXPECTED_RECIPE=$(cd /tmp && "${PYTHON[@]}" -c 'import sys
+from campari.decam.staging import Recipe
+print(Recipe.from_yaml(sys.argv[1]).id)' "$RECIPE") || { echo "$RECIPE does not load" >&2; return 2; }
+    if [ -s "$RUN/RECIPE_ID" ]; then
+        [ "$(cat "$RUN/RECIPE_ID")" = "$EXPECTED_RECIPE" ] ||
+            { echo "recipe id $EXPECTED_RECIPE, but this run began with $(cat "$RUN/RECIPE_ID")" >&2; return 4; }
+    elif [[ " ${DRIVER_ARGS:-} " != *" --dry-run "* ]]; then
+        mkdir -p "$RUN" && echo "$EXPECTED_RECIPE" > "$RUN/RECIPE_ID"
+    fi
+}
+
+start_report() {
+    echo "node $(hostname)  job ${SLURM_JOB_ID:-none}  area $AREA  start $(date -Is)"
+    [ -d "$CAMPARI_SNAPSHOT/campari" ] || { echo "no snapshot $CAMPARI_SNAPSHOT" >&2; return 2; }
+    (cd /tmp && "${PYTHON[@]}" -c 'import campari, decam_cosmology
+print("campari", campari.__file__); print("decam_cosmology", decam_cosmology.__file__)')
+}

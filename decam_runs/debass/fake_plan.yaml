@@ -1,0 +1,9 @@
+# Settings of the DEBASS fake plan (campari.decam.fakes.SiteConfig; everything else at its default). Numbers are per
+# supernova. Build command: see combine_lists.py. Seed 20261226.
+n_mirror: 3          # on the supernova's own host, same isophote, at least 8 arcsec from the supernova
+n_twin: 4            # on other galaxies where their brightness equals that at the supernova, plus missing mirrors
+n_bright: 5          # on any galaxy, own host included, at 18 to 21 mag/arcsec^2 in r
+n_gradient: 3
+n_host: 3
+n_blank: 2
+blank_radius: 10.0   # as in the DES pilot's second plan

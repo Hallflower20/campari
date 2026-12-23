@@ -42,7 +42,7 @@ BASELINE_PLANS = [(SAMPLE, "bl_gold"), (SAMPLE, "bl_560sn_b1"), (SAMPLE, "bl_560
                   (RECOVERY, "bl_recov_all560"), (RECOVERY, "recov_bl_micro")]
 BANDS = list("griz")
 CCD_RADIUS = 0.19                # degrees; CCD centre to corner is 0.167
-PAD_BEFORE, PAD_AFTER = 60.0, 200.0
+PAD_BEFORE, PAD_AFTER = wd.PAD_BEFORE, wd.PAD_AFTER     # 60 and 300 days, as for the DES fits
 WCS_COLS = [f"{k}{i}" for k in ("CRVAL", "CRPIX") for i in (1, 2)] + ["CD1_1", "CD1_2", "CD2_1", "CD2_2"] + [
     f"PV{a}_{i}" for a in (1, 2) for i in range(11)]
 CCD_COLS = ["md5sum", "EXPNUM", "CCDNUM", "DETPOS", "band", "MJD_OBS", "exptime", "proposal", "PLVER", "MAGZERO",
@@ -234,11 +234,13 @@ def sky_groups(names, pairs):
 def build_windows(targets, points):
     """Light windows in the format of campari.decam.windows.
 
-    windows.py's pseudo-seasons (2013 to 2017) do not apply to DEBASS. A supernova without a Rule B1 window gets its own
-    SFFT science nights with the same padding.
+    Rule B1 windows with the end moved as windows.py does. Its pseudo-seasons (2013 to 2017) do not apply to DEBASS: a
+    supernova without a Rule B1 window gets its own SFFT science nights with the same padding.
     """
     table = read(SFFT / "export_zp27.5/windows.parquet", ["SNID", "lo", "hi"])
     table["name"] = table["SNID"].map(targets.dropna(subset="sfft_req").set_index("sfft_req")["name"])
+    table["lo"] += wd.PIPELINE_PAD[0] - PAD_BEFORE
+    table["hi"] += PAD_AFTER - wd.PIPELINE_PAD[1]
     light = {n: wd.merge_intervals(g["lo"], g["hi"]) for n, g in table.groupby("name")}
     span = points.groupby("TARGET_SNID")["night"].agg(["min", "max"])
     rows = []
