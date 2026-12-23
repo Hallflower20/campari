@@ -1,5 +1,7 @@
 """End-to-end fits of synthetic bundles: recovered fluxes, errors and bookkeeping."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from snappl.config import Config
@@ -191,3 +193,85 @@ def test_runner_needs_no_roman_packages():
     import sys
     code = f"import sys, {runner.__name__}; assert 'campari.campari_runner' not in sys.modules"
     subprocess.run([sys.executable, "-s", "-c", code], check=True)
+
+
+def with_attrs(stampset, **attrs):
+    return StampSet(stampset.epochs, stampset.image, stampset.mask, stampset.psf_grid, stampset.wcs,
+                    attrs=stampset.attrs | attrs)
+
+
+def test_bundle_calibration_rule_wins(tmp_path):
+    """The stamp mode and DQ rule stored in a bundle are used, whatever the config says."""
+    stampset, truth = simulate_stampset(mjds=mjds(8, 5), lightcurve=LIGHTCURVE, noiseless=True, n_masked=0, seed=8,
+                                        stamp_mode="clip")
+    y, x = 20, 20
+    stampset.mask[:, y, x] = 5  # a code on the target that only the bundle's rule ignores
+    overrides = options("block", **{GRID + "type": "none"})
+    rule = {"stamp_mode": "clip", "r_fit": 7.0, "ignored_dq_codes": [5, 7]}
+    # Through a file, where the list becomes JSON text.
+    path = write_stampset(tmp_path / "x.h5", with_attrs(stampset, **rule), "bundle")
+    table, _ = fit_bundle(path, "r", *WINDOW, overrides=overrides)
+    table, true = in_window(SimpleNamespace(table=table), truth)
+    np.testing.assert_allclose(table["FLUXCAL"], true, rtol=1e-4)
+    unruled, _ = in_window(fit_stampset(stampset, "r", *WINDOW, overrides=overrides), truth)
+    assert np.all(unruled["NPIX"] == table["NPIX"] - 1)
+    assert np.abs(unruled["FLUXCAL"] / true - 1).max() > 1e-4  # wrong stamp mode
+
+    for bad, match in (({"r_fit": 8.0}, "cutoff is 7"), ({"stamp_mode": None}, "but not")):
+        attrs = {k: v for k, v in (rule | bad).items() if v is not None}
+        with pytest.raises(ValueError, match=match):
+            fit_stampset(with_attrs(stampset, **attrs), "r", *WINDOW, overrides=overrides)
+
+
+def test_missing_calibration_rule_warns_once(monkeypatch):
+    stampset, _ = simulate_stampset(mjds=mjds(6, 3), seed=9)
+    messages = []
+    monkeypatch.setattr(runner, "_warned_no_calibration_rule", False)
+    monkeypatch.setattr(runner.SNLogger, "warning", lambda text: messages.append(text))
+    for _ in range(2):
+        fit_stampset(stampset, "r", *WINDOW, overrides=options("block", **{GRID + "type": "none"}))
+    assert sum("does not record" in m for m in messages) == 1
+
+
+def test_solver_options():
+    stampset, truth = simulate_stampset(mjds=mjds(10, 6), lightcurve=LIGHTCURVE, host_flux=600.0, seed=10)
+    base = options("block", **{GRID + "spacing": 1})
+    plain = fit_stampset(stampset, "r", *WINDOW, overrides=base)
+
+    def fit(**solver_options):
+        extra = {f"{CAMPARI}solver_options.{k}": v for k, v in solver_options.items()}
+        return fit_stampset(stampset, "r", *WINDOW, overrides=base | extra)
+
+    explicit = fit(rcond=None, smoothness=0)
+    np.testing.assert_array_equal(plain.model.best_fit_model_values, explicit.model.best_fit_model_values)
+    assert not plain.model.solver_diagnostics["regularised"]
+
+    cut = fit(rcond="1e-6").model.solver_diagnostics  # YAML gives numbers without a point as text
+    assert cut["rcond"] == 1e-6 and cut["rank"] < plain.model.solver_diagnostics["rank"]
+
+    smooth = fit(smoothness=1e-3)
+    assert smooth.model.solver_diagnostics["regularised"]
+    grid = [f.model.best_fit_model_values[:17 * 17].reshape(17, 17) for f in (plain, smooth)]
+    rough = [np.std(np.diff(g, 2, axis=0)) for g in grid]
+    assert rough[1] < 0.1 * rough[0]
+
+    with pytest.raises(ValueError, match="Unknown"):
+        fit(smoothnes=1.0)
+    with pytest.raises(ValueError, match="0 or positive"):
+        fit(smoothness=-1.0)
+
+
+def test_smoothness_does_not_depend_on_the_grid_spacing():
+    """The penalty of one smooth scene is the same on grids of different spacing."""
+    from campari.run_one_object import _scene_regulariser
+    from campari.decam.image import DECamStampImage
+    image = DECamStampImage.from_stampset(simulate_stampset(mjds=[1.0], rotation_deg=20, stamp_size=61)[0], 0)
+    penalties = []
+    for spacing in (0.5, 0.75, 1.0):
+        axis = np.arange(5, 55 + spacing / 2, spacing)
+        x, y = (a.ravel() for a in np.meshgrid(axis, axis))
+        ra, dec = image.get_wcs().pixel_to_world(x, y)
+        scene = np.exp(-((x - 30) ** 2 + (y - 30) ** 2) / (2 * 5.0 ** 2)) * spacing ** 2
+        penalties.append(scene @ _scene_regulariser(2.0, image, ra, dec) @ scene)
+    # Integral of f_xx^2 + f_yy^2 for a unit-height Gaussian of width s: 2 * (3/4) pi / s^2.
+    np.testing.assert_allclose(penalties, 2.0 * 1.5 * np.pi / 25, rtol=0.03)

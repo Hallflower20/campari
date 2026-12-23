@@ -1,9 +1,10 @@
 # campari configuration for DECam stamp bundles (campari.decam.runner).
 #
 # STARTING POINTS, NOT TUNED: cutout_size, grid_options.spacing, subsize and cutoff are first guesses for DECam
-# seeing. Tune them on injected fakes, never on real supernovae. On noiseless simulations a compact host leaves flux
-# residuals of about 3% of its surface brightness per pixel at spacing 1.0, and 10 times less at 0.75, for 1.8
-# times as many grid points.
+# seeing. Tune them on injected fakes, never on real supernovae.
+# Avoid whole-number grid spacings: every grid point then has the same sub-pixel phase in an image, and the errors of
+# the package's Lanczos-3 PSF interpolation add up. In noiseless simulations of a compact host, flux errors at 1.0 and
+# 2.0 px are 8 times those at 0.75 and 1.5 px.
 
 photometry:
   campari:
@@ -16,6 +17,10 @@ photometry:
     make_initial_guess: true
     method: lsqr
     solver: block        # "dense" builds the full design matrix: small problems only
+    # Both change supernova fluxes on fine grids. Set them on injected fakes in real images.
+    solver_options:
+      rcond: null        # relative eigenvalue cut of the scene solution. null is the solver's own, about 1e-12
+      smoothness: 0.0    # curvature penalty on the scene, 1 / (flux at zeropoint 31.4 per px^4)^2. 0 is none
     pixel: false
     subtract_background_method: fit
     use_real_images: true
@@ -41,8 +46,9 @@ photometry:
       error_floor: null
 
     decam:
-      # Stamp mode of decam_cosmology.calibration.psf. null means the package default (DEFAULT_PHOT_STAMP).
-      # It must be the mode the bundle's zeropoints were measured with.
+      # Only for bundles that do not record how their zeropoints were measured. Otherwise the bundle's own stamp mode
+      # and DQ rule are used, and grid_options.cutoff must equal its fit radius.
+      # stamp_mode null means the package default (DEFAULT_PHOT_STAMP).
       stamp_mode: null
       ignored_dq_codes: [7]   # every other nonzero CP code makes a pixel bad
 

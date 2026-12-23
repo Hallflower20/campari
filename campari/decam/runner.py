@@ -26,6 +26,7 @@ through the other epochs. On simulations the pull width of FLUXCALERR is 1.0 to 
 """
 
 import contextlib
+import json
 import os
 import pathlib
 import sys
@@ -97,7 +98,40 @@ def _load_run_one_object():
     return run_one_object
 
 
-def _drop_reasons(epochs):
+_warned_no_calibration_rule = False
+
+
+def _pixel_rule(attrs, options, name):
+    """PSF stamp mode and ignored DQ codes for a fit, checked against how the bundle's zeropoints were measured.
+
+    A zeropoint only holds for the PSF rendering, fit radius and mask rule it was measured with, so a bundle that
+    records them (attributes stamp_mode, r_fit, ignored_dq_codes) decides, and a different weight cutoff is an error.
+    Bundles that record none of them use the config, with one warning per process.
+    """
+    global _warned_no_calibration_rule
+    keys = ("stamp_mode", "r_fit", "ignored_dq_codes")
+    present = [key for key in keys if key in attrs]
+    if not present:
+        if not _warned_no_calibration_rule:
+            SNLogger.warning(f"{name}: the bundle does not record how its zeropoints were measured. Using the stamp "
+                             "mode, DQ rule and cutoff of the config unchecked. Not repeated for other bundles.")
+            _warned_no_calibration_rule = True
+        decam = options.get("decam") or {}
+        ignored = decam.get("ignored_dq_codes")
+        return decam.get("stamp_mode") or DEFAULT_PHOT_STAMP, DEFAULT_IGNORED_DQ_CODES if ignored is None else ignored
+
+    if len(present) != len(keys):
+        raise ValueError(f"{name}: the bundle records {present} but not {sorted(set(keys) - set(present))}")
+    cutoff, r_fit = options["grid_options"]["cutoff"], float(attrs["r_fit"])
+    if cutoff is None or not np.isclose(float(cutoff), r_fit, rtol=0, atol=1e-6):
+        raise ValueError(f"{name}: grid_options.cutoff is {cutoff} px, but the bundle's zeropoints were measured "
+                         f"within {r_fit} px")
+    ignored = attrs["ignored_dq_codes"]
+    ignored = json.loads(ignored) if isinstance(ignored, str) else ignored
+    return str(attrs["stamp_mode"]), tuple(int(code) for code in np.atleast_1d(ignored))
+
+
+def drop_reasons(epochs):
     """Why each epoch cannot be fitted; an empty string for usable epochs."""
     reason = np.full(len(epochs), "", dtype=object)
     reason[~(np.isfinite(epochs["sky_sigma"]) & (epochs["sky_sigma"] > 0))] = "bad sky_sigma"
@@ -115,7 +149,7 @@ def fit_stampset(stampset, band, mjd_start, mjd_end, ra=None, dec=None, config=N
     name = str(stampset.attrs.get("name", "unnamed"))
 
     sub = stampset.band(band)
-    reason = _drop_reasons(sub.epochs)
+    reason = drop_reasons(sub.epochs)
     usable = reason == ""
     bad = sub.epochs[~usable]
     dropped = pd.DataFrame({"EXPNUM": bad["expnum"].astype(int), "CCDNUM": bad["ccdnum"].astype(int),
@@ -135,10 +169,7 @@ def fit_stampset(stampset, band, mjd_start, mjd_end, ra=None, dec=None, config=N
             raise ValueError(f"{name}: no {band}-band epochs outside the supernova window, so the host and the "
                              "supernova are degenerate")
 
-        decam = opt.get("decam") or {}
-        stamp_mode = decam.get("stamp_mode") or DEFAULT_PHOT_STAMP
-        ignored = decam.get("ignored_dq_codes")
-        ignored = DEFAULT_IGNORED_DQ_CODES if ignored is None else ignored
+        stamp_mode, ignored = _pixel_rule(stampset.attrs, opt, name)
         images = [DECamStampImage.from_stampset(sub, k, stamp_mode=stamp_mode, ignored_dq_codes=ignored)
                   for k in range(len(sub))]
         diaobj = SimpleNamespace(name=name, ra=ra, dec=dec, mjd_start=mjd_start, mjd_end=mjd_end)
@@ -245,7 +276,8 @@ def fit_bundle(bundle_path, band, mjd_start, mjd_end, ra=None, dec=None, config=
     Returns
     -------
     (table, flux_cov), as described in BundleFit. Epochs with nonzero status, no zeropoint or no sky noise are
-    left out with a warning; use fit_stampset to get the list.
+    left out with a warning; use fit_stampset to get the list. If the bundle records how its zeropoints were measured,
+    its stamp mode and DQ rule are used, and a config with another weight cutoff is refused.
     """
     fit = fit_stampset(read_stampset(bundle_path), band, mjd_start, mjd_end, ra=ra, dec=dec, config=config,
                        overrides=overrides, object_type=object_type, nprocs=nprocs)

@@ -23,7 +23,7 @@ from campari.model_building import (
     build_model_for_one_image,
 )
 from campari.plotting import plot_cutouts
-from campari.solver import SceneAccumulator
+from campari.solver import SceneAccumulator, smoothness_regulariser
 from campari.utils import (banner, calculate_local_surface_brightness, campari_lightcurve_model,
                            convert_band_name, get_weights)
 from snappl.config import Config
@@ -94,6 +94,25 @@ def _iterate_models(indices, cutout_image_list, whole_sca_wcs_list, kwarg_dict, 
                                                 whole_sca_wcs=whole_sca_wcs_list[i], **kwarg_dict)
 
 
+def _scene_regulariser(smoothness, reference_image, ra_grid, dec_grid):
+    """Penalty matrix for photometry.campari.solver_options.smoothness, or None if it is 0 or there is no grid.
+
+    The penalty is smoothness * integral of (d2 f/dx2)^2 + (d2 f/dy2)^2, where f is the scene's flux per square pixel,
+    in the units of the common zeropoint, and x, y are pixels of reference_image, on which the grid was defined. So
+    1 / sqrt(smoothness) is roughly the largest curvature of f left alone, whatever the grid spacing.
+    """
+    if not (np.isfinite(smoothness) and smoothness >= 0):
+        raise ValueError(f"photometry.campari.solver_options.smoothness must be 0 or positive, not {smoothness}.")
+    if smoothness == 0 or np.size(ra_grid) == 0:
+        return None
+    x, y = reference_image.get_wcs().world_to_pixel(ra_grid, dec_grid)
+    steps = np.diff(np.sort(x))
+    spacing = steps[steps > 0.01].min()  # smaller steps are WCS rounding within a column of the grid
+    # A grid point holds flux f * spacing^2, a second difference is spacing^2 times a second derivative, and each
+    # point stands for an area spacing^2: (spacing^2 * spacing^2)^-2 * spacing^2 = spacing^-6.
+    return smoothness_regulariser(x, y, smoothness / spacing**6, spacing=spacing)
+
+
 def _fit_block(cutout_image_list, whole_sca_wcs_list, weights, num_detect_images, kwarg_dict, nprocs):
     """Fit the scene model with campari.solver, one image at a time, without building the global design matrix.
 
@@ -102,6 +121,11 @@ def _fit_block(cutout_image_list, whole_sca_wcs_list, weights, num_detect_images
 
     The model images need the design arrays again after the solution is known. They are kept in memory
     up to photometry.campari.solver_cache_gb (default 2), and rebuilt for the images beyond that.
+
+    Settings under photometry.campari.solver_options, both optional:
+    rcond: relative eigenvalue cut of the scene solution, see SceneAccumulator.solve. Default null, the solver's own.
+    smoothness: strength of the curvature penalty on the scene, see _scene_regulariser. Default 0, no penalty. Needs a
+        regular grid.
 
     Returns a dict of campari_lightcurve_model arguments. best_fit_model_values has the same layout as in the dense
     solver: grid, then one sky per image if the sky is fit, then one flux per image (0 if not a detection image).
@@ -132,7 +156,15 @@ def _fit_block(cutout_image_list, whole_sca_wcs_list, weights, num_detect_images
     data = [im.data.flatten() for im in cutout_image_list]
     cache_bytes = Config.get().value("photometry.campari.solver_cache_gb", default=2) * 1e9
     cache = {}
-    accumulator = SceneAccumulator(grid_size)
+    options = Config.get().value("photometry.campari.solver_options", default=None) or {}
+    unknown = set(options) - {"rcond", "smoothness"}
+    if unknown:
+        raise ValueError(f"Unknown photometry.campari.solver_options: {sorted(unknown)}")
+    rcond = options.get("rcond")
+    # float() because YAML reads numbers like 1e-10 as strings.
+    regulariser = _scene_regulariser(float(options.get("smoothness") or 0), cutout_image_list[0],
+                                     kwarg_dict["ra_grid"], kwarg_dict["dec_grid"])
+    accumulator = SceneAccumulator(grid_size, regulariser=regulariser)
     for i, bg_model, transient_model in _iterate_models(range(num_images), cutout_image_list, whole_sca_wcs_list,
                                                         kwarg_dict, nprocs):
         A, L, names = design(i, bg_model, transient_model)
@@ -143,7 +175,7 @@ def _fit_block(cutout_image_list, whole_sca_wcs_list, weights, num_detect_images
             cache[i] = (A, L)
 
     banner("Solving Photometry")
-    solution = accumulator.solve()
+    solution = accumulator.solve(rcond=None if rcond is None else float(rcond))
     diagnostics = solution.diagnostics | {
         "flux_flag": solution.flux_flag,
         "sky_flag": solution.params["sky"].flag if fit_sky else None,
