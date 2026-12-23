@@ -26,10 +26,25 @@ which reproduces the published numbers by construction.  On the 2026-12-19 table
 values on all 144,341 benchmark rows, all of which have a baseline.
 
 DEBASS has no external reference, so ``score_pair`` compares two methods (SMP and SFFT) with each other.
+
+Scene-modelling fits (``campari.decam.fit_batch``) enter through ``collect_fits``.  Where the other side is a
+nightly value, the night's exposures are combined with their covariance: ``(1' C^-1 f) / (1' C^-1 1)``, with
+variance ``1 / (1' C^-1 1)``.  ``C`` is the saved flux covariance with ``FLUXCALERR**2`` on its diagonal,
+because the saved matrix holds the fit (and position) terms only, not the source and host photon noise.
+
+    python -m campari.decam.scoring des    --fits <dir> [--fields S1 C3] [--out <dir>] ...
+    python -m campari.decam.scoring debass --fits <dir> [--ladder delve-ps1] [--out <dir>] ...
+
+Both refuse to compare supernova fluxes without ``--i-confirm-settings-are-frozen <tag>``, which is recorded in
+the output; ``--dry-run`` needs no tag and reads no fluxes, only fit markers, epoch keys and quality flags.
 """
 
 # Standard Library
+import argparse
+import json
+import sys
 from pathlib import Path
+from typing import NamedTuple
 
 # Common Library
 import numpy as np
@@ -45,6 +60,7 @@ from decam_cosmology.validation.des_score import (
     iv_flux_scale_slope,
     leave_one_out_prediction,
 )
+from snappl.logger import SNLogger
 
 VALIDATION = Path("/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/validation")
 DEFAULT_BENCHMARK = VALIDATION / "des-5yr-harmonized-20261219" / "des10_5yr_2013_2017_matched_epochs.parquet"
@@ -155,7 +171,207 @@ def night_of(mjd):
     return (np.datetime64("1858-11-17") + day.astype("timedelta64[D]")).astype(str)
 
 
-def align_method(bench, table):
+class FitCollection(NamedTuple):
+    """Scene-modelling fits read by ``collect_fits``.
+
+    table : usable in-window epochs, one row per exposure: SNID, band, EXPNUM, CCDNUM, det, MJD, NIGHT, kind and
+        (unless keys only) FLUXCAL, FLUXCALERR
+    summary : one row per (target, band): status and the epochs kept and dropped by reason
+    covariances : {(SNID, band): (flux_cov, expnum, ccdnum)}
+    epochs : every epoch of every fit table with its ``reason`` ("kept" or why not)
+    digests : the config digests of the fits
+    """
+
+    table: pd.DataFrame
+    summary: pd.DataFrame
+    covariances: dict
+    epochs: pd.DataFrame
+    digests: tuple
+
+
+DROP_REASONS = ("out_of_window", "rejected", "flagged", "bad_flux", "bad_error")
+FIT_KEYS = ["MJD", "EXPNUM", "CCDNUM", "DETPOS", "IN_WINDOW", "FLUX_FLAG"]
+
+
+def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", keys_only=False,
+                 allow_mixed_config=False):
+    """Read ``campari.decam.fit_batch`` outputs into the tables the scorer takes.
+
+    Parameters
+    ----------
+    fits_dirs : path or list of paths
+        Fit output directories.  A (target, band) may be in one of them only.
+    names : list of str, optional
+        Target names (the DES SNID as a string for DES).  Only their files are opened.  Default: every marker.
+    kinds : list of str, optional
+        Keep fits whose marker has one of these kinds ("sn", "star", "blank", "fake").
+    targets : DataFrame or path to csv, optional
+        A target list with a ``name`` column; restricts like ``names``.
+    bands : str
+        Band letters.
+    keys_only : bool
+        Read no flux or error column and no covariance; epochs are then judged by window and flags only.
+    allow_mixed_config : bool
+        Accept fits with different config digests.
+
+    Returns
+    -------
+    FitCollection
+        An epoch is usable if it is in the fit window, USED (when the column exists), has FLUX_FLAG <= 0
+        (0 good, -1 the dense solver, which does not check), a finite flux and a positive finite error.
+    """
+    fits_dirs = [Path(d) for d in ([fits_dirs] if isinstance(fits_dirs, (str, Path)) else fits_dirs)]
+    for directory in fits_dirs:
+        if not directory.is_dir():
+            raise FileNotFoundError(f"No fit directory {directory}")
+    if targets is not None:
+        if not isinstance(targets, pd.DataFrame):
+            targets = pd.read_csv(targets, usecols=["name"], dtype=str)
+        listed = list(targets["name"].astype(str).str.strip())
+        names = listed if names is None else sorted(set(listed) & {str(n) for n in names})
+
+    markers = {}
+    for directory in fits_dirs:
+        if names is None:
+            paths = sorted(directory.glob("*_[a-zA-Z].json"))
+        else:
+            paths = [directory / f"{name}_{band}.json" for name in dict.fromkeys(map(str, names)) for band in bands]
+        for path in paths:
+            name, band = path.stem.rsplit("_", 1)
+            if band not in bands or not path.exists():
+                continue
+            if (name, band) in markers:
+                raise ValueError(f"{name} {band} is fitted in {markers[name, band][0]} and in {directory}")
+            try:
+                marker = json.loads(path.read_text())
+            except json.JSONDecodeError:
+                marker = {"status": "failed", "message": "unreadable marker"}
+            markers[name, band] = (directory, marker)
+    if kinds is not None:
+        markers = {key: value for key, value in markers.items() if value[1].get("kind") in set(kinds)}
+
+    digests = tuple(sorted({str(m["config_digest"]) for _, m in markers.values() if m.get("config_digest")}))
+    if len(digests) > 1 and not allow_mixed_config:
+        raise ValueError(f"fits with different config digests {digests}; pass allow_mixed_config to mix them")
+
+    summary, parts, covariances = [], [], {}
+    for (name, band), (directory, marker) in markers.items():
+        status, message = str(marker.get("status", "failed")), str(marker.get("message", ""))
+        record = {"SNID": name, "band": band, "kind": marker.get("kind", ""), "status": status, "message": message,
+                  "n_epochs": 0, "n_kept": 0, **{reason: 0 for reason in DROP_REASONS}}  # fmt: skip
+        table_path = directory / f"{name}_{band}.parquet"
+        if status == "done" and not table_path.exists():
+            record["status"], record["message"] = "failed", "marker says done but there is no table"
+        if record["status"] == "done":
+            available = set(pq.read_schema(table_path).names)
+            columns = FIT_KEYS + (["USED"] if "USED" in available else [])
+            columns += [] if keys_only else ["FLUXCAL", "FLUXCALERR"]
+            assert_blind_columns(columns)
+            frame = pq.read_table(table_path, columns=columns).to_pandas()
+            conditions = [~frame["IN_WINDOW"].to_numpy(bool)]
+            conditions.append(~frame["USED"].to_numpy(bool) if "USED" in frame else np.zeros(len(frame), bool))
+            conditions.append(frame["FLUX_FLAG"].to_numpy(float) > 0)
+            if not keys_only:
+                conditions.append(~np.isfinite(frame["FLUXCAL"].to_numpy(float)))
+                error = frame["FLUXCALERR"].to_numpy(float)
+                conditions.append(~(np.isfinite(error) & (error > 0)))
+            frame["reason"] = np.select(conditions, DROP_REASONS[: len(conditions)], "kept")
+            frame["SNID"], frame["band"] = name, band
+            parts.append(frame)
+            counts = frame["reason"].value_counts()
+            record.update(n_epochs=len(frame), n_kept=int(counts.get("kept", 0)))
+            record.update({reason: int(counts.get(reason, 0)) for reason in DROP_REASONS})
+            cov_path = directory / f"{name}_{band}_cov.npz"
+            if not keys_only and cov_path.exists():
+                with np.load(cov_path) as f:
+                    covariances[name, band] = (f["flux_cov"], f["expnum"], f["ccdnum"])
+        summary.append(record)
+    for name in dict.fromkeys(map(str, names or [])):
+        for band in bands:
+            if (name, band) not in markers and kinds is None:
+                summary.append({"SNID": name, "band": band, "kind": "", "status": "missing", "message": "",
+                                "n_epochs": 0, "n_kept": 0, **{reason: 0 for reason in DROP_REASONS}})  # fmt: skip
+
+    fluxes = [] if keys_only else ["FLUXCAL", "FLUXCALERR"]
+    columns = ["SNID", "band", "EXPNUM", "CCDNUM", "det", "MJD", "NIGHT", "kind", *fluxes]
+    if parts:
+        epochs = pd.concat(parts, ignore_index=True).rename(columns={"DETPOS": "det"})
+    else:
+        epochs = pd.DataFrame(columns=["SNID", "band", "EXPNUM", "CCDNUM", "det", "MJD", "reason", *fluxes])
+    epochs["NIGHT"] = night_of(epochs["MJD"])
+    epochs["kind"] = "single"
+    table = epochs.loc[epochs["reason"] == "kept", columns].reset_index(drop=True)
+    summary_columns = ["SNID", "band", "kind", "status", "message", "n_epochs", "n_kept", *DROP_REASONS]
+    return FitCollection(table, pd.DataFrame(summary, columns=summary_columns), covariances, epochs, digests)
+
+
+def _night_covariance(group, covariances):
+    """Covariance of the rows of ``group`` (one SN and band), or None if it cannot be had."""
+    entry = covariances.get((group["SNID"].iloc[0], group["band"].iloc[0]))
+    if entry is None:
+        return None
+    matrix, expnum, ccdnum = entry
+    index = {key: i for i, key in enumerate(zip(expnum.tolist(), ccdnum.tolist()))}
+    try:
+        rows = [index[key] for key in zip(group["EXPNUM"].astype(int), group["CCDNUM"].astype(int))]
+    except KeyError:
+        return None
+    covariance = matrix[np.ix_(rows, rows)].astype(float)
+    np.fill_diagonal(covariance, group["FLUXCALERR"].to_numpy(float) ** 2)
+    return covariance if np.all(np.isfinite(covariance)) else None
+
+
+def combine_epochs(group, covariances=None):
+    """Minimum-variance mean of the fluxes of one SN, band and night.
+
+    Parameters
+    ----------
+    group : DataFrame
+        SNID, band, FLUXCAL, FLUXCALERR, and EXPNUM and CCDNUM if ``covariances`` is given.
+    covariances : dict, optional
+        ``FitCollection.covariances``.  None means the epochs are independent (inverse-variance mean).
+
+    Returns
+    -------
+    flux, err, weighting
+        ``weighting`` is "single" (one epoch), "covariance", "diagonal" (no covariances given) or
+        "diagonal_fallback" (covariances given but none usable for these epochs: missing, or not positive
+        definite).
+    """
+    flux = group["FLUXCAL"].to_numpy(float)
+    variance = group["FLUXCALERR"].to_numpy(float) ** 2
+    if len(flux) == 1:
+        return float(flux[0]), float(np.sqrt(variance[0])), "single"
+    weighting = "diagonal"
+    if covariances is not None:
+        weighting = "diagonal_fallback"
+        covariance = _night_covariance(group, covariances)
+        if covariance is not None:
+            try:
+                np.linalg.cholesky(covariance)
+            except np.linalg.LinAlgError:
+                pass
+            else:
+                solved = np.linalg.solve(covariance, np.ones(len(flux)))
+                return float(solved @ flux / solved.sum()), float(np.sqrt(1.0 / solved.sum())), "covariance"
+    weight = 1.0 / variance
+    return float(weight @ flux / weight.sum()), float(np.sqrt(1.0 / weight.sum())), weighting
+
+
+def combine_nightly(table, covariances=None, key=("SNID", "band", "NIGHT", "CCDNUM")):
+    """One row per ``key``: FLUXCAL, FLUXCALERR, n (exposures) and weighting (see ``combine_epochs``)."""
+    key = list(key)
+    records = [
+        (*index, *combine_epochs(group, covariances), len(group)) for index, group in table.groupby(key, sort=True)
+    ]
+    out = pd.DataFrame(records, columns=[*key, "FLUXCAL", "FLUXCALERR", "weighting", "n"])
+    fallback = int((out["weighting"] == "diagonal_fallback").sum())
+    if fallback:
+        SNLogger.warning(f"{fallback} of {len(out)} nightly means have no usable covariance; diagonal weights used")
+    return out
+
+
+def align_method(bench, table, covariances=None, details=False):
     """Put a method's per-exposure fluxes on the benchmark rows.
 
     Parameters
@@ -165,13 +381,17 @@ def align_method(bench, table):
     table : DataFrame
         Columns SNID (DES identifier), band, EXPNUM, CCDNUM, MJD, FLUXCAL, FLUXCALERR (zeropoint 27.5),
         one row per exposure.
+    covariances : dict, optional
+        ``FitCollection.covariances``, for the nightly means.
+    details : bool
+        Also return the weighting of every row (see ``combine_epochs``; "" where unmatched).
 
     Returns
     -------
-    flux, err, n_used : arrays aligned with ``bench``
+    flux, err, n_used[, weighting] : arrays aligned with ``bench``
         ``same_exposure`` rows are matched on (SNID, band, EXPNUM, CCDNUM).  ``same_night`` rows (DES
-        nightly values) take the inverse-variance mean of the method's exposures on
-        (SNID, band, night, CCDNUM); CCDNUM keeps overlapping pointings apart.  Unmatched rows are NaN.
+        nightly values) take the combination of the method's exposures on (SNID, band, night, CCDNUM);
+        CCDNUM keeps overlapping pointings apart.  Unmatched rows are NaN.
     """
     columns = ["SNID", "band", "EXPNUM", "CCDNUM", "MJD", "FLUXCAL", "FLUXCALERR"]
     work = table[columns].copy()
@@ -182,22 +402,23 @@ def align_method(bench, table):
     if work.duplicated(exposure_key).any():
         raise ValueError(f"method table has repeated rows for {exposure_key}")
     work["NIGHT"] = night_of(work["MJD"])
-    weight = 1.0 / work["FLUXCALERR"].astype(float) ** 2
-    work["_w"], work["_wf"] = weight, weight * work["FLUXCAL"].astype(float)
 
     night_key = ["SNID", "band", "NIGHT", "CCDNUM"]
-    nightly = work.groupby(night_key)[["_w", "_wf"]].sum()
-    nightly["n"] = work.groupby(night_key).size()
-    by_night = bench[night_key].join(nightly, on=night_key)
+    single = (bench["match"] == "same_exposure").to_numpy()
+    wanted = bench.loc[~single, night_key].drop_duplicates()
+    nightly = combine_nightly(work.merge(wanted, on=night_key), covariances, night_key)
+    by_night = bench[night_key].merge(nightly, on=night_key, how="left", validate="many_to_one")
     by_exposure = bench[exposure_key].merge(
         work[exposure_key + ["FLUXCAL", "FLUXCALERR"]], on=exposure_key, how="left", validate="many_to_one"
     )
 
-    single = (bench["match"] == "same_exposure").to_numpy()
-    flux = np.where(single, by_exposure["FLUXCAL"], by_night["_wf"] / by_night["_w"]).astype(float)
-    err = np.where(single, by_exposure["FLUXCALERR"], np.sqrt(1.0 / by_night["_w"])).astype(float)
+    flux = np.where(single, by_exposure["FLUXCAL"], by_night["FLUXCAL"]).astype(float)
+    err = np.where(single, by_exposure["FLUXCALERR"], by_night["FLUXCALERR"]).astype(float)
     n_used = np.where(single, np.isfinite(flux).astype(float), by_night["n"].fillna(0)).astype(int)
-    return flux, err, n_used
+    if not details:
+        return flux, err, n_used
+    weighting = np.where(single, np.where(np.isfinite(flux), "single", ""), by_night["weighting"].fillna(""))
+    return flux, err, n_used, weighting.astype(str)
 
 
 def lower_median(values):
@@ -248,7 +469,9 @@ def _resolve(bench, methods):
     common = np.isfinite(bench["F_REF"]) & np.isfinite(bench["F_LOO"]) & (bench["F_LOO"] > 0)
     common = common.to_numpy()
     for name, source in methods.items():
-        if isinstance(source, pd.DataFrame):
+        if isinstance(source, FitCollection):
+            flux, err, _ = align_method(bench, source.table, source.covariances)
+        elif isinstance(source, pd.DataFrame):
             flux, err, _ = align_method(bench, source)
         else:
             flux, err = (bench[column].to_numpy(float) for column in source)
@@ -269,7 +492,8 @@ def score_methods(bench, methods, thresholds=THRESHOLDS, bands=BANDS, fields=Non
     bench : DataFrame
         From ``load_benchmark``.
     methods : dict
-        name -> per-exposure DataFrame (see ``align_method``) or (flux column, error column) of ``bench``;
+        name -> ``FitCollection``, per-exposure DataFrame (see ``align_method``) or (flux column, error column)
+        of ``bench``;
         the SFFT pipeline is ``{"sfft": SFFT}``.
     thresholds : sequence of float
         Cuts on ``PRED_SNR``.
@@ -408,7 +632,7 @@ def score_colours(bench, methods, thresholds=THRESHOLDS, fields=None, n_boot=N_B
     return pd.DataFrame(out)
 
 
-def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None):
+def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None, keys_only=False):
     """Load the baselined, de-duplicated DEBASS SFFT light curves.
 
     Parameters
@@ -417,6 +641,8 @@ def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None):
         Zeropoint reference ladder; selects the validation tree.
     points : path, optional
         Export points table, overriding the one selected by ``ladder``.
+    keys_only : bool
+        Read no flux or error column (no FLUXCAL/FLUXCALERR in the result), for coverage checks.
 
     Returns
     -------
@@ -432,6 +658,8 @@ def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None):
         "TARGET_SNID", "REQ", "band", "kind", "MJD", "dir", "det", "E_OURS", "X_DIFF", "Y_DIFF",
         "FLUX_OURS_BASESUB", "FLUXERR_OURS_BASESUB", "HAS_BASELINE",
     ]  # fmt: skip
+    if keys_only:
+        columns = [c for c in columns if not c.startswith(("FLUX", "E_OURS"))]
     assert_blind_columns(columns)
     frame = pq.read_table(assert_blind_path(points), columns=columns).to_pandas()
     counts = {"export": (len(frame), frame["REQ"].nunique())}
@@ -445,14 +673,15 @@ def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None):
     frame["SNID"] = frame["SNID"].astype(str).str.strip()
     frame["NIGHT"] = night_of(frame["MJD"])
     keep = ["SNID", "REQ", "band", "MJD", "NIGHT", "kind", "det", "dir", "FLUXCAL", "FLUXCALERR"]
-    frame = frame[keep].reset_index(drop=True)
+    frame = frame[keep[:-2] if keys_only else keep].reset_index(drop=True)
     frame.attrs["counts"] = counts
     return frame
 
 
 def _method_table(table):
     """Normalise a method table: finite rows with positive errors, NIGHT from MJD, kind default 'single'."""
-    columns = [c for c in ("SNID", "band", "MJD", "kind", "det", "FLUXCAL", "FLUXCALERR") if c in table]
+    wanted = ("SNID", "band", "MJD", "kind", "det", "EXPNUM", "CCDNUM", "FLUXCAL", "FLUXCALERR")
+    columns = [c for c in wanted if c in table]
     assert_blind_columns(columns)
     work = table[columns].copy()
     work["SNID"] = work["SNID"].astype(str).str.strip()
@@ -481,25 +710,32 @@ def _one_to_one(a, b, keys, tolerance=None):
     return pairs
 
 
+def _unpack(method):
+    """(table, covariances) of a DataFrame or a FitCollection."""
+    return (method.table, method.covariances) if isinstance(method, FitCollection) else (method, None)
+
+
 def join_pair(a, b):
     """Match two methods' light curves epoch by epoch.
 
     Single exposures of both are matched on (SNID, band) and MJD within ``MJD_TOLERANCE``; nightly rows of
-    both on (SNID, band, night).  A remaining nightly row of one method takes the inverse-variance mean of
-    the other's remaining single exposures on that (SNID, band, night); where two nightly rows share a night
-    (overlapping pointings) and both tables carry ``det``, exposures on the same detector are used.
+    both on (SNID, band, night).  A remaining nightly row of one method takes the combination of the other's
+    remaining single exposures on that (SNID, band, night), with their covariance if that method is a
+    ``FitCollection`` (see ``combine_epochs``); where two nightly rows share a night (overlapping pointings)
+    and both tables carry ``det``, exposures on the same detector are used.
 
     Returns
     -------
     joined, a_only, b_only : DataFrame
         ``joined`` has SNID, band, MJD, NIGHT, F_a, E_a, F_b, E_b, b_row (row of the normalised ``b``, -1
-        where ``b`` was combined onto a nightly row of ``a``).  ``a_only``/``b_only`` are the unmatched rows.
+        where ``b`` was combined onto a nightly row of ``a``) and weighting.  ``a_only``/``b_only`` are unmatched rows.
     """
+    (a, cov_a), (b, cov_b) = _unpack(a), _unpack(b)
     a, b = _method_table(a), _method_table(b)
     out, used_a, used_b = [], set(), set()
 
-    def add(row, flux_a, err_a, flux_b, err_b, b_row):
-        out.append((row.SNID, row.band, row.MJD, row.NIGHT, flux_a, err_a, flux_b, err_b, b_row))
+    def add(row, flux_a, err_a, flux_b, err_b, b_row, weighting="single"):
+        out.append((row.SNID, row.band, row.MJD, row.NIGHT, flux_a, err_a, flux_b, err_b, b_row, weighting))
 
     for kind, keys, tolerance in (("single", ["SNID", "band"], MJD_TOLERANCE),
                                   ("nightly", ["SNID", "band", "NIGHT"], None)):
@@ -527,17 +763,16 @@ def join_pair(a, b):
                 group = group[group["det"] == row.det]
                 if group.empty:
                     continue
-            weight = 1.0 / group["FLUXCALERR"].to_numpy(float) ** 2
-            flux = float(np.sum(weight * group["FLUXCAL"]) / weight.sum())
-            err = float(np.sqrt(1.0 / weight.sum()))
+            flux, err, weighting = combine_epochs(group, cov_b if a_is_nightly else cov_a)
             if a_is_nightly:
-                add(row, row.FLUXCAL, row.FLUXCALERR, flux, err, -1)
+                add(row, row.FLUXCAL, row.FLUXCALERR, flux, err, -1, weighting)
             else:
-                add(row, flux, err, row.FLUXCAL, row.FLUXCALERR, index)
+                add(row, flux, err, row.FLUXCAL, row.FLUXCALERR, index, weighting)
             used_n.add(index)
             used_s.update(group.index)
 
-    joined = pd.DataFrame(out, columns=["SNID", "band", "MJD", "NIGHT", "F_a", "E_a", "F_b", "E_b", "b_row"])
+    columns = ["SNID", "band", "MJD", "NIGHT", "F_a", "E_a", "F_b", "E_b", "b_row", "weighting"]
+    joined = pd.DataFrame(out, columns=columns)
     joined = joined.sort_values(["SNID", "band", "MJD"], kind="stable").reset_index(drop=True)
     return joined, a[~a.index.isin(list(used_a))], b[~b.index.isin(list(used_b))]
 
@@ -547,7 +782,7 @@ def score_pair(a, b, selection="loo", loo_from=None, thresholds=THRESHOLDS, band
 
     Parameters
     ----------
-    a, b : DataFrame
+    a, b : DataFrame or FitCollection
         SNID, band, MJD, FLUXCAL, FLUXCALERR (zeropoint 27.5), and optionally kind ("single" default or
         "nightly") and det.  For SMP versus SFFT, ``a`` is SMP and ``b`` is ``load_debass_sfft()``.
     selection : {"loo", "mean"}
@@ -576,10 +811,10 @@ def score_pair(a, b, selection="loo", loo_from=None, thresholds=THRESHOLDS, band
     f_a, e_a = joined["F_a"].to_numpy(float), joined["E_a"].to_numpy(float)
     f_b, e_b = joined["F_b"].to_numpy(float), joined["E_b"].to_numpy(float)
 
-    b_rows = _method_table(b)
+    b_rows = _method_table(_unpack(b)[0])
     predicted_snr_b = np.full(len(b_rows), np.nan)
     if selection == "loo":
-        source = b_rows if loo_from is None else _method_table(loo_from)
+        source = b_rows if loo_from is None else _method_table(_unpack(loo_from)[0])
         # predict at every epoch of b and of the joined set, from the neighbouring nights of ``source``
         targets = pd.concat([b_rows, joined], ignore_index=True)[["SNID", "band", "MJD"]]
         targets["FLUXCAL"], targets["FLUXCALERR"] = np.nan, np.nan  # contribute nothing to predictions
@@ -649,3 +884,195 @@ def score_pair(a, b, selection="loo", loo_from=None, thresholds=THRESHOLDS, band
                 record[f"b_only_snr{threshold}"] = int((passing & unmatched_b).sum())
         completeness.append(record)
     return pd.DataFrame(scores), pd.DataFrame(completeness)
+
+
+# Command line -------------------------------------------------------------------------------------------------
+
+BENCHMARK_KEYS = ["DES_SNID", "band", "FIELD", "night", "EXPNUM", "CCDNUM", "MJD_des", "match"]
+
+
+def load_benchmark_keys(table=DEFAULT_BENCHMARK, cid_list=None):
+    """The identifying columns of the benchmark rows, without any flux or S/N (for coverage checks)."""
+    assert_blind_columns(BENCHMARK_KEYS)
+    frame = pq.read_table(assert_blind_path(table), columns=BENCHMARK_KEYS).to_pandas()
+    frame = frame.rename(columns=BENCHMARK_COLUMNS)
+    cids = pd.read_csv(assert_blind_path(cid_list or data_file("des_sn5yr_hd_cids.csv")), comment="#", dtype=str)
+    frame["SNID"] = frame["SNID"].astype(str).str.strip()
+    keep = set(cids.loc[cids["IDSURVEY"] == "10", "CID"].str.strip())
+    return frame.loc[frame["SNID"].isin(keep)].reset_index(drop=True)
+
+
+def des_coverage(bench, fits):
+    """Why each benchmark row would or would not be matched by ``fits``, from markers and epoch keys.
+
+    Returns ``bench`` with a column ``coverage``: "matched", "no_fit" (no marker for the SN and band),
+    "fit_skipped", "fit_failed", "epoch_not_in_fit", or the reason the epoch was dropped (``DROP_REASONS``;
+    for a night with several exposures, the reason of the last one in the order of ``DROP_REASONS``).
+    """
+    out = bench.copy()
+    status = fits.summary.set_index(["SNID", "band"])["status"].to_dict()
+    exposure, night = {}, {}
+    order = {reason: i for i, reason in enumerate((*DROP_REASONS[::-1], "kept"))}
+    for e in fits.epochs[["SNID", "band", "EXPNUM", "CCDNUM", "NIGHT", "reason"]].itertuples(index=False):
+        exposure[e.SNID, e.band, int(e.EXPNUM), int(e.CCDNUM)] = e.reason
+        key = (e.SNID, e.band, e.NIGHT, int(e.CCDNUM))
+        if order[e.reason] >= order.get(night.get(key), -1):
+            night[key] = e.reason
+    mjd_night = night_of(out["MJD"])
+    coverage = []
+    for row, when in zip(out.itertuples(index=False), mjd_night):
+        state = status.get((row.SNID, row.band))
+        if state != "done":
+            coverage.append("no_fit" if state in (None, "missing") else f"fit_{state}")
+            continue
+        if row.match == "same_exposure":
+            reason = exposure.get((row.SNID, row.band, int(row.EXPNUM), int(row.CCDNUM)))
+        else:
+            reason = night.get((row.SNID, row.band, when, int(row.CCDNUM)))
+        coverage.append("epoch_not_in_fit" if reason is None else "matched" if reason == "kept" else reason)
+    out["coverage"] = coverage
+    return out
+
+
+def coverage_table(rows, by):
+    """Counts of ``coverage`` values per group of the columns ``by``, with the total and the matched fraction."""
+    table = rows.groupby([*by, "coverage"]).size().unstack("coverage", fill_value=0)
+    if "matched" not in table:
+        table["matched"] = 0
+    table["rows"] = table.sum(axis=1)
+    table["matched_fraction"] = table["matched"] / table["rows"]
+    first = ["rows", "matched", "matched_fraction"]
+    return table[first + [c for c in table.columns if c not in first]].reset_index()
+
+
+def _write(out, tables, lines, record):
+    """Print the summary; write tables, summary.txt and run.json if there is an output directory."""
+    text = "\n".join(lines)
+    print(text)
+    if out is None:
+        return
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    for name, table in tables.items():
+        table.to_csv(out / f"{name}.csv", index=False)
+    (out / "summary.txt").write_text(text + "\n")
+    (out / "run.json").write_text(json.dumps(record, indent=1) + "\n")
+
+
+def _show(table, digits=3):
+    return table.round(digits).to_string(index=False) if len(table) else "  (none)"
+
+
+def _fit_lines(fits):
+    counts = fits.summary["status"].value_counts().to_dict()
+    dropped = {reason: int(fits.summary[reason].sum()) for reason in DROP_REASONS}
+    return [
+        f"config digests: {', '.join(fits.digests) or 'none'}",
+        f"fits by status: {counts}",
+        f"epochs kept {int(fits.summary['n_kept'].sum())} of {int(fits.summary['n_epochs'].sum())}; "
+        f"dropped by reason: {dropped}",
+    ]
+
+
+def _run_des(args, record):
+    names_of = load_benchmark_keys(args.benchmark, args.cids)
+    if args.fields:
+        names_of = names_of[names_of["FIELD"].isin(args.fields)].reset_index(drop=True)
+    # only the files of benchmark supernovae are opened
+    fits = collect_fits(args.fits, names=sorted(set(names_of["SNID"])), keys_only=args.dry_run,
+                        allow_mixed_config=args.allow_mixed_config)
+    record["config_digests"] = list(fits.digests)
+    lines = [f"DES {'DRY RUN (no fluxes read)' if args.dry_run else 'scores'}; fits: {' '.join(args.fits)}",
+             f"fields: {' '.join(args.fields) if args.fields else 'all'}", *_fit_lines(fits)]
+    rows = des_coverage(names_of, fits)
+    fitted_ccds = sorted(set(fits.epochs["CCDNUM"].astype(int)))
+    on_ccds = rows[rows["CCDNUM"].isin(fitted_ccds)]
+    tables = {"fit_summary": fits.summary}
+    for label, frame in (("all", rows), ("fitted_ccds", on_ccds)):
+        for name, by in (("band", ["band"]), ("field_match", ["FIELD", "match"])):
+            tables[f"coverage_{label}_{name}"] = coverage_table(frame, by) if len(frame) else pd.DataFrame()
+    lines.append(f"\nbenchmark rows: {len(rows)}, matched {int((rows['coverage'] == 'matched').sum())}")
+    lines += ["coverage by band:", _show(tables["coverage_all_band"])]
+    lines += ["coverage by field and match type:", _show(tables["coverage_all_field_match"])]
+    lines.append(f"\nrows on the CCDs present in the fits ({' '.join(map(str, fitted_ccds))}): {len(on_ccds)}")
+    lines += [_show(tables["coverage_fitted_ccds_band"]), _show(tables["coverage_fitted_ccds_field_match"])]
+    if args.dry_run:
+        return tables, lines
+
+    bench = load_benchmark(args.benchmark, args.cids)
+    methods = {"smp": fits, "sfft": SFFT}
+    scores, differences = score_methods(bench, methods, fields=args.fields, n_boot=args.n_boot)
+    colours = score_colours(bench, methods, fields=args.fields, n_boot=args.n_boot)
+    weighting = align_method(bench, fits.table, fits.covariances, details=True)[3]
+    record["weighting"] = pd.Series(weighting[weighting != ""]).value_counts().to_dict()
+    tables.update(scores=scores, differences=differences, colours=colours)
+    lines += [f"\nnightly weighting over matched rows: {record['weighting']}",
+              "\nscores against DES (identical epochs):", _show(scores),
+              "\nmethod differences:", _show(differences), "\nsame-night colours:", _show(colours)]
+    return tables, lines
+
+
+def _run_debass(args, record):
+    sfft = load_debass_sfft(args.ladder, points=args.points, keys_only=args.dry_run)
+    fits = collect_fits(args.fits, names=sorted(set(sfft["SNID"])), keys_only=args.dry_run,
+                        allow_mixed_config=args.allow_mixed_config)
+    record.update(config_digests=list(fits.digests), ladder=args.ladder, sfft_counts=sfft.attrs.get("counts"))
+    fitted = set(fits.summary.loc[fits.summary["status"] != "missing", "SNID"])
+    reference = sfft[sfft["SNID"].isin(fitted)].reset_index(drop=True)
+    lines = [f"DEBASS {'DRY RUN (no fluxes read)' if args.dry_run else 'SMP - SFFT'}; fits: {' '.join(args.fits)}",
+             f"ladder: {args.ladder}; SFFT counts: {sfft.attrs.get('counts')}", *_fit_lines(fits),
+             f"SFFT targets with a fit attempted: {len(fitted)} of {sfft['SNID'].nunique()}; "
+             f"comparison is restricted to them ({len(reference)} SFFT rows)"]
+    tables = {"fit_summary": fits.summary}
+    if args.dry_run:
+        # join on keys alone: unit placeholders stand in for the fluxes, which were not read
+        joined, smp_only, sfft_only = join_pair(fits.table.assign(FLUXCAL=1.0, FLUXCALERR=1.0),
+                                                reference.assign(FLUXCAL=1.0, FLUXCALERR=1.0))
+        count = lambda frame: frame.groupby("band").size()  # noqa: E731
+        coverage = pd.DataFrame({"both": count(joined), "smp_only": count(smp_only), "sfft_only": count(sfft_only)})
+        tables["coverage_band"] = coverage.fillna(0).astype(int).rename_axis("band").reset_index()
+        lines += ["\nrows by band:", _show(tables["coverage_band"])]
+        return tables, lines
+    for selection in ("loo", "mean"):
+        scores, completeness = score_pair(fits, reference, selection=selection, n_boot=args.n_boot)
+        tables[f"scores_{selection}"], tables[f"completeness_{selection}"] = scores, completeness
+        lines += [f"\nSMP - SFFT, {selection} selection:", _show(scores), "completeness:", _show(completeness)]
+    weighting = join_pair(fits, reference)[0]["weighting"].value_counts().to_dict()
+    record["weighting"] = weighting
+    lines.append(f"\nnightly weighting over joined rows: {weighting}")
+    return tables, lines
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m campari.decam.scoring", description="Score DECam SMP fits.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    des, debass = commands.add_parser("des"), commands.add_parser("debass")
+    for sub in (des, debass):
+        sub.add_argument("--fits", required=True, nargs="+", help="fit_batch output directories")
+        sub.add_argument("--out", help="directory for tables, summary.txt and run.json")
+        sub.add_argument("--i-confirm-settings-are-frozen", metavar="TAG", dest="tag",
+                         help="git tag of the frozen configuration; required to compare supernova fluxes")
+        sub.add_argument("--dry-run", action="store_true", help="coverage only; reads no fluxes")
+        sub.add_argument("--allow-mixed-config", action="store_true")
+        sub.add_argument("--n-boot", type=int, default=N_BOOT)
+    des.add_argument("--fields", nargs="+", help="DES fields, e.g. S1 C3")
+    des.add_argument("--benchmark", default=DEFAULT_BENCHMARK)
+    des.add_argument("--cids")
+    debass.add_argument("--ladder", choices=sorted(DEBASS_TREES), default="des-dr11-dr10-ps1")
+    debass.add_argument("--points", help="SFFT export points table, instead of the ladder's")
+    args = parser.parse_args(argv)
+
+    tag = (args.tag or "").strip()
+    if not args.dry_run and not tag:
+        parser.error("refusing to compare supernova fluxes: the fit settings must first be frozen. Give "
+                     "--i-confirm-settings-are-frozen <git tag of the frozen configuration>, or use --dry-run")
+    record = {"command": args.command, "dry_run": args.dry_run, "frozen_tag": tag or None, "fits": args.fits,
+              "n_boot": args.n_boot, "argv": list(sys.argv[1:] if argv is None else argv)}
+    tables, lines = (_run_des if args.command == "des" else _run_debass)(args, record)
+    lines.insert(1, f"settings frozen tag: {tag or 'none (dry run)'}")
+    _write(args.out, tables, lines, record)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

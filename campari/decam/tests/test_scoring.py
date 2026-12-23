@@ -1,3 +1,6 @@
+# Standard Library
+import json
+
 # Common Library
 import numpy as np
 import pandas as pd
@@ -204,3 +207,174 @@ def test_load_debass_sfft_filters_and_deduplicates(tmp_path):
     out = scoring.load_debass_sfft(points=tmp_path / "points.parquet")
     assert out.attrs["counts"] == {"export": (4, 1), "has_baseline": (3, 1), "deduplicated": (2, 1)}
     assert out["SNID"].tolist() == ["2021a", "2021a"] and out["FLUXCALERR"].tolist() == [1.0, 1.0]
+
+
+# Fit directories ----------------------------------------------------------------------------------------------
+
+
+def write_fit(directory, name, band, epochs, correlation=0.0, digest="abc", cov=True, status="done"):
+    """A fit_batch-like fit. ``epochs``: dicts with mjd, flux, err and optionally in_window, used, flag."""
+    directory.mkdir(exist_ok=True)
+    marker = {"name": name, "band": band, "status": status, "kind": "sn", "config_digest": digest}
+    (directory / f"{name}_{band}.json").write_text(json.dumps(marker))
+    if status != "done":
+        return
+    table = pd.DataFrame(
+        [{"MJD": e["mjd"], "EXPNUM": e["expnum"], "CCDNUM": 5, "DETPOS": "N4", "IN_WINDOW": e.get("in_window", True),
+          "FLUX_FLAG": e.get("flag", 0), "USED": e.get("used", True), "FLUXCAL": e["flux"],
+          "FLUXCALERR": e["err"]} for e in epochs]
+    )  # fmt: skip
+    table.to_parquet(directory / f"{name}_{band}.parquet", index=False)
+    window = table[table["IN_WINDOW"]]
+    error = window["FLUXCALERR"].to_numpy(float)
+    matrix = correlation * np.outer(error, error) if cov else np.zeros((len(error),) * 2)
+    np.fill_diagonal(matrix, (0.8 * error) ** 2)  # the saved diagonal lacks the photon terms
+    if cov:
+        np.savez(directory / f"{name}_{band}_cov.npz", flux_cov=matrix, expnum=window["EXPNUM"],
+                 ccdnum=window["CCDNUM"], mjd=window["MJD"])  # fmt: skip
+
+
+def night_of_epochs():
+    return [{"mjd": 59000.20, "expnum": 1, "flux": 10.0, "err": 1.0},
+            {"mjd": 59000.21, "expnum": 2, "flux": 20.0, "err": 2.0}]  # fmt: skip
+
+
+def test_combine_epochs_uses_covariance(tmp_path):
+    write_fit(tmp_path / "f", "11", "g", night_of_epochs(), correlation=0.4)
+    fits = scoring.collect_fits(tmp_path / "f")
+    flux, err, weighting = scoring.combine_epochs(fits.table, fits.covariances)
+    inverse = np.linalg.inv(np.array([[1.0, 0.8], [0.8, 4.0]]))  # diagonal is FLUXCALERR**2
+    one = np.ones(2)
+    assert weighting == "covariance"
+    assert flux == pytest.approx(one @ inverse @ [10.0, 20.0] / (one @ inverse @ one))
+    assert err == pytest.approx(np.sqrt(1 / (one @ inverse @ one)))
+    flux, err, weighting = scoring.combine_epochs(fits.table)
+    assert (flux, weighting) == (pytest.approx(12.0), "diagonal")
+    assert err == pytest.approx(np.sqrt(0.8))
+
+
+def test_missing_covariance_falls_back(tmp_path):
+    write_fit(tmp_path / "f", "11", "g", night_of_epochs(), cov=False)
+    fits = scoring.collect_fits(tmp_path / "f")
+    nightly = scoring.combine_nightly(fits.table, fits.covariances)
+    assert nightly["weighting"].tolist() == ["diagonal_fallback"]
+    assert nightly["FLUXCAL"].iloc[0] == pytest.approx(12.0)
+
+
+def test_collect_fits_drops_and_counts(tmp_path):
+    epochs = [{"mjd": 59000.2 + i, "expnum": i, "flux": 1.0, "err": 1.0} for i in range(6)]
+    epochs[0]["in_window"], epochs[1]["used"], epochs[2]["flag"] = False, False, 2
+    epochs[3]["flux"], epochs[4]["err"] = np.nan, np.inf
+    write_fit(tmp_path / "f", "11", "g", epochs, cov=False)
+    write_fit(tmp_path / "f", "11", "r", epochs, status="failed")
+    fits = scoring.collect_fits(tmp_path / "f", names=["11", "99"], bands="gr")
+    assert fits.table["EXPNUM"].tolist() == [5]
+    summary = fits.summary.set_index(["SNID", "band"])
+    assert summary.loc[("11", "g"), list(scoring.DROP_REASONS)].tolist() == [1, 1, 1, 1, 1]
+    assert summary.loc[("11", "r"), "status"] == "failed"
+    assert summary.loc[("99", "g"), "status"] == "missing"
+    keys = scoring.collect_fits(tmp_path / "f", keys_only=True)
+    assert "FLUXCAL" not in keys.table and "FLUXCAL" not in keys.epochs and keys.covariances == {}
+
+
+def test_mixed_config_refused(tmp_path):
+    write_fit(tmp_path / "a", "11", "g", night_of_epochs(), digest="x")
+    write_fit(tmp_path / "b", "12", "g", night_of_epochs(), digest="y")
+    with pytest.raises(ValueError, match="config digests"):
+        scoring.collect_fits([tmp_path / "a", tmp_path / "b"])
+    mixed = scoring.collect_fits([tmp_path / "a", tmp_path / "b"], allow_mixed_config=True)
+    assert mixed.digests == ("x", "y")
+    with pytest.raises(ValueError, match="is fitted in"):
+        scoring.collect_fits([tmp_path / "a", tmp_path / "a"])
+
+
+def write_des(tmp_path):
+    """Benchmark, export, identifier list and fit directory for one supernova: two g and two r nights."""
+    rows = []
+    for band, expnum, mjd, match in (("g", 1, 59000.20, "same_night"), ("g", 3, 59004.20, "same_exposure"),
+                                     ("r", 5, 59000.22, "same_exposure"), ("r", 7, 59004.22, "same_exposure")):
+        rows.append({
+            "DES_SNID": "11", "band": band, "FIELD": "S1", "night": scoring.night_of([mjd])[0], "EXPNUM": expnum,
+            "CCDNUM": 5, "MJD_des": mjd, "kind": "single", "match": match, "n_exp": 1, "FLUXCAL": 100.0,
+            "FLUXCALERR": 1.0, "F_LOO": 100.0, "E_DES_P": 1.0, "PRED_SNR": 100.0, "FLUX_OURS_BASESUB": 99.0,
+            "FLUXERR_OURS_BASESUB": 1.0, "REQ": "BOX1", "BATCH": "b", "dir": f"d{expnum}", "det": "N4",
+        })  # fmt: skip
+    frame = pd.DataFrame(rows)
+    frame.to_parquet(tmp_path / "rows.parquet")
+    (tmp_path / "cids.csv").write_text("CID,IDSURVEY\n11,10\n")
+    (tmp_path / "export_zp27.5").mkdir()
+    export = frame[["REQ", "BATCH", "band", "dir", "det", "FLUX_OURS_BASESUB", "FLUXERR_OURS_BASESUB"]]
+    export.rename(columns={"REQ": "SNID"}).assign(HAS_BASELINE=True).to_parquet(
+        tmp_path / "export_zp27.5" / "points.parquet")  # fmt: skip
+    fits = tmp_path / "fits"
+    write_fit(fits, "11", "g", [{"mjd": 59000.20, "expnum": 1, "flux": 98.0, "err": 1.0},
+                                {"mjd": 59000.21, "expnum": 2, "flux": 98.0, "err": 1.0},
+                                {"mjd": 59004.20, "expnum": 3, "flux": 98.0, "err": 1.0, "used": False}],
+              correlation=0.3)  # fmt: skip
+    write_fit(fits, "11", "r", [{"mjd": 59000.22, "expnum": 5, "flux": 98.0, "err": 1.0}])
+    return ["des", "--fits", str(fits), "--benchmark", str(tmp_path / "rows.parquet"), "--cids",
+            str(tmp_path / "cids.csv")]  # fmt: skip
+
+
+def test_cli_refuses_without_confirmation(tmp_path, capsys, monkeypatch):
+    arguments = write_des(tmp_path)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("data read before the refusal")
+
+    monkeypatch.setattr(scoring.pq, "read_table", forbidden)
+    for extra in ([], ["--i-confirm-settings-are-frozen", " "]):
+        with pytest.raises(SystemExit) as error:
+            scoring.main(arguments + extra)
+        assert error.value.code != 0
+        assert "refusing" in capsys.readouterr().err
+
+
+def test_cli_dry_run_reads_no_fluxes(tmp_path, monkeypatch):
+    arguments = write_des(tmp_path)
+    read = scoring.pq.read_table
+    seen = []
+
+    def spy(path, columns=None, **kwargs):
+        seen.extend(columns)
+        return read(path, columns=columns, **kwargs)
+
+    monkeypatch.setattr(scoring.pq, "read_table", spy)
+    monkeypatch.setattr(scoring.np, "load", lambda *a, **k: pytest.fail("covariance read in a dry run"))
+    assert scoring.main(arguments + ["--dry-run", "--out", str(tmp_path / "dry")]) == 0
+    assert not [c for c in seen if "FLUX" in c.upper() and c != "FLUX_FLAG" or c in ("F_LOO", "PRED_SNR")]
+    coverage = pd.read_csv(tmp_path / "dry" / "coverage_all_band.csv").set_index("band")
+    assert coverage.loc["g", "matched"] == 1 and coverage.loc["g", "rejected"] == 1
+    assert coverage.loc["r", "matched"] == 1 and coverage.loc["r", "epoch_not_in_fit"] == 1
+
+
+def test_cli_des_end_to_end(tmp_path):
+    arguments = write_des(tmp_path)
+    out = tmp_path / "out"
+    assert scoring.main(arguments + ["--i-confirm-settings-are-frozen", "v1", "--out", str(out), "--n-boot", "5"]) == 0
+    record = json.loads((out / "run.json").read_text())
+    assert record["frozen_tag"] == "v1" and record["weighting"] == {"covariance": 1, "single": 1}
+    scores = pd.read_csv(out / "scores.csv").set_index(["method", "snr_min", "band"])
+    assert scores.loc[("smp", 5, "griz"), "n_epochs"] == scores.loc[("sfft", 5, "griz"), "n_epochs"] == 2
+    assert scores.loc[("smp", 5, "griz"), "median_mmag"] == pytest.approx(0.02 * scoring.MMAG)
+    assert "v1" in (out / "summary.txt").read_text()
+
+
+def test_cli_debass_end_to_end(tmp_path):
+    points, fits = tmp_path / "points.parquet", tmp_path / "fits"
+    rows = [{"TARGET_SNID": "2021a", "REQ": "BOX1", "band": "g", "kind": "nightly", "MJD": 59000.205 + 4 * n,
+             "dir": f"d{n}", "det": "N4", "E_OURS": 1.0, "X_DIFF": 100.0, "Y_DIFF": 100.0,
+             "FLUX_OURS_BASESUB": 100.0, "FLUXERR_OURS_BASESUB": 1.0, "HAS_BASELINE": True}
+            for n in range(5)]  # fmt: skip
+    pd.DataFrame(rows).to_parquet(points)
+    epochs = [{"mjd": 59000.2 + 4 * n + 0.01 * k, "expnum": 10 * n + k, "flux": 98.0, "err": 1.0}
+              for n in range(5) for k in range(2)]  # fmt: skip
+    write_fit(fits, "2021a", "g", epochs)
+    arguments = ["debass", "--fits", str(fits), "--points", str(points), "--n-boot", "5"]
+    assert scoring.main(arguments + ["--dry-run", "--out", str(tmp_path / "dry")]) == 0
+    assert pd.read_csv(tmp_path / "dry" / "coverage_band.csv")["both"].tolist() == [5]
+    out = tmp_path / "out"
+    assert scoring.main(arguments + ["--i-confirm-settings-are-frozen", "v1", "--out", str(out)]) == 0
+    assert json.loads((out / "run.json").read_text())["weighting"] == {"covariance": 5}
+    scores = pd.read_csv(out / "scores_loo.csv").set_index(["snr_min", "band"])
+    assert scores.loc[(10, "g"), "median_mmag"] == pytest.approx(0.02 * scoring.MMAG)
