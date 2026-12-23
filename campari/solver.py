@@ -69,6 +69,19 @@ Regulariser
 R defaults to nothing. If given, ``a^T R a`` is equivalent to a zero-mean Gaussian prior on the grid with
 inverse covariance R, and all covariances returned are posterior covariances under that prior. They do not
 include the bias the prior introduces when the true scene disagrees with it.
+
+Shared nonlinear parameters
+---------------------------
+The first local column of some images may depend on a few parameters q shared by all images, through its shape
+only: a transient whose position is unknown. Given the derivatives K_i = dL_i[:, 0] / dq, linearising the model
+about the current q adds global columns X_i = theta_i[0] K_i to the least-squares problem. Eliminating the theta_i and
+then a, exactly as above, leaves the marginal normal equations of q alone:
+
+    F = sum_i X_i^T M_i X_i - B^T S^-1 B,    g = sum_i X_i^T M_i (d_i - A_i a),    B = sum_i A_i^T M_i X_i,
+
+with M_i = W_i - W_i L_i H_i^-1 L_i^T W_i. F^-1 g is the Gauss-Newton step of the full problem in (a, theta, q), and
+F^-1 is the covariance of q marginalised over a and all theta. The fitted theta_i change with q at the rate
+-(H_i^-1 L_i^T W_i X_i - H_i^-1 B_i S^-1 B). SceneSolution.shape_terms returns F, g and that rate for the first column.
 """
 
 from collections import namedtuple
@@ -93,6 +106,9 @@ LocalParameter = namedtuple("LocalParameter", ["image", "value", "sigma", "flag"
 
 # P = H^-1 B, t = H^-1 c, hinv = H^-1 (pseudo-inverses where H is singular), flag: per-column flags.
 _ImageBlock = namedtuple("_ImageBlock", ["image_id", "labels", "P", "t", "hinv", "flag", "npix"])
+# With K the weighted shape derivative after projecting out the local columns: A^T K, K^T K, K^T d, and the change
+# of the first local parameter that absorbs K.
+_ShapeBlock = namedtuple("_ShapeBlock", ["AtK", "KtK", "Ktd", "tK"])
 
 
 def _used_rows(d, w):
@@ -135,12 +151,22 @@ class SceneAccumulator:
         self._blocks = []
         self._ids = set()
         self._designs = []
+        self._shapes = {}  # image position -> _ShapeBlock
 
     @property
     def n_images(self):
         return len(self._blocks)
 
-    def add_image(self, A, L, d, w, labels=(), image_id=None):
+    def copy(self):
+        """An independent accumulator with the same images."""
+        new = SceneAccumulator(self.n_grid, keep_design=self.keep_design)
+        new.regulariser = self.regulariser
+        new._S, new._r, new._diag, new._dd = self._S.copy(order="F"), self._r.copy(), self._diag.copy(), self._dd
+        new._blocks, new._ids, new._designs = list(self._blocks), set(self._ids), list(self._designs)
+        new._shapes = dict(self._shapes)
+        return new
+
+    def add_image(self, A, L, d, w, labels=(), image_id=None, shape_derivative=None):
         """Fold one image into the normal equations. The arrays are not modified, and not kept.
 
         Parameters
@@ -152,6 +178,8 @@ class SceneAccumulator:
         labels: k distinct strings naming the columns of L, e.g. ("sn", "sky").
         image_id: hashable identifier, unique across all images. Defaults to the position in this accumulator;
             must be given explicitly if accumulators are to be merged.
+        shape_derivative: (n, m) array, derivative of the first column of L with respect to m parameters shared by all
+            images, for SceneSolution.shape_terms. Does not change anything else.
         """
         d = np.asarray(d, dtype=np.float64).ravel()
         w = np.asarray(w, dtype=np.float64).ravel()
@@ -204,6 +232,16 @@ class SceneAccumulator:
         Aw -= Q @ QtA
         dw = dw - Q @ Qtd
 
+        if shape_derivative is not None:
+            K = np.asarray(shape_derivative, dtype=np.float64)
+            if K.ndim != 2 or K.shape[0] != d.size or k == 0:
+                raise ValueError(f"shape_derivative has shape {K.shape}, and L has {k} columns. Need one row per pixel "
+                                 "and at least one local column.")
+            Kw = K[use] * sqrt_w[:, None]
+            QtK = Q.T @ Kw
+            Kw -= Q @ QtK
+            self._shapes[self.n_images] = _ShapeBlock(Aw.T @ Kw, Kw.T @ Kw, Kw.T @ dw, T[0] @ QtK)
+
         if self.n_grid > 0 and dw.size > 0:
             # Aw.T is Fortran ordered, so BLAS uses it without a copy, and updates self._S in place.
             self._S = scipy.linalg.blas.dsyrk(1.0, Aw.T, beta=1.0, c=self._S, trans=0, lower=0, overwrite_c=1)
@@ -227,6 +265,7 @@ class SceneAccumulator:
             raise ValueError("Can only merge accumulators with the same regulariser.")
         if self._ids & other._ids:
             raise ValueError("Both accumulators contain the same image_id. Pass a unique image_id to add_image.")
+        self._shapes.update({self.n_images + i: shape for i, shape in other._shapes.items()})
         self._S += other._S
         self._r += other._r
         self._diag += other._diag
@@ -347,6 +386,9 @@ class SceneAccumulator:
                                  image_ids=[b.image_id for b in self._blocks],
                                  labels=[b.labels for b in self._blocks],
                                  npix=np.array([b.npix for b in self._blocks], dtype=int), chi2_total=chi2_total)
+        solution.penalty = 0.0 if self.regulariser is None else float(grid @ self.regulariser @ grid)
+        solution._shapes = dict(self._shapes)
+        solution._first_P = {i: self._blocks[i].P[0] for i in self._shapes}
         for i, (Aw, Lw, dw) in enumerate(self._designs):
             solution.chi2_per_image[i] = np.sum((dw - Aw @ grid - Lw @ theta[i])**2)
         return solution
@@ -368,6 +410,7 @@ class SceneSolution:
         until evaluate_image has been called for the image, unless the accumulator had keep_design=True.
     chi2_total: the same summed over all images. Always available, but computed as a difference of large
         numbers: its absolute error is about eps times the weighted sum of squares of the data.
+    penalty: a^T R a. chi2_total + penalty is the minimum of the objective.
     null_basis: (G, n_dropped) array. Adding any combination of its columns to ``grid`` (and refitting theta) fits
         the data equally well.
     diagnostics: dict, see SceneAccumulator.solve.
@@ -389,6 +432,29 @@ class SceneSolution:
         self.chi2_total = chi2_total
         empty = LocalParameter(np.zeros(0, dtype=int), np.zeros(0), np.zeros(0), np.zeros(0, dtype=int))
         self.flux_image, self.flux, self.flux_sigma, self.flux_flag = params.get(cov_label, empty)
+
+    def shape_terms(self):
+        """Marginal normal equations of the shared shape parameters q, see the module docstring.
+
+        Returns
+        -------
+        fisher: (m, m) array F
+        gradient: (m,) array g. The objective's derivative with respect to q is -2 g.
+        rate: (n, m) array, d theta[0] / dq for the images added with a shape_derivative, in the order added
+        Everything is evaluated at the fitted theta[0] of this solution.
+        """
+        if not self._shapes:
+            raise ValueError("No image was added with a shape_derivative.")
+        images = sorted(self._shapes)
+        value = {i: self.theta[i][0] for i in images}
+        blocks = [self._shapes[i] for i in images]
+        B = sum(value[i] * b.AtK for i, b in zip(images, blocks))
+        half = self._grid_cov_factor.T @ B  # S^+ = factor @ factor.T
+        fisher = sum(value[i]**2 * b.KtK for i, b in zip(images, blocks)) - half.T @ half
+        gradient = sum(value[i] * (b.Ktd - b.AtK.T @ self.grid) for i, b in zip(images, blocks))
+        SB = self._grid_cov_factor @ half
+        rate = np.array([self._first_P[i] @ SB - value[i] * b.tK for i, b in zip(images, blocks)])
+        return (fisher + fisher.T) / 2, gradient, rate
 
     def grid_covariance(self):
         """Covariance of the grid amplitudes within the retained directions (dropped ones count as fixed)."""

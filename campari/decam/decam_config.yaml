@@ -53,6 +53,13 @@ photometry:
       # stamp_mode null means the package default (DEFAULT_PHOT_STAMP).
       stamp_mode: null
       ignored_dq_codes: [7]   # every other nonzero CP code makes a pixel bad
+      # Used only when the position is fitted (fit_batch --fit-position). See campari/decam/position.py for the reasons.
+      position:
+        prior_sigma_px: 1.0
+        max_offset_px: 2.0
+        min_total_snr: 15.0
+        min_epochs: 3
+        max_sigma_px: 0.3
 
   campari_io:
     # campari.plotting reads debug_dir on import. Nothing is written there unless a debug plot is asked for.

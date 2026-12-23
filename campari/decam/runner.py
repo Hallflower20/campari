@@ -11,7 +11,8 @@ FLUXERR_FIT   from the fit, whose pixel weights hold sky noise only
 FLUXERR_SRC   photon noise of the supernova
 FLUXERR_HOST  photon noise of the fitted host (Brout et al. 2019, arXiv:1811.02378, Sec. 3.4)
 FLUXERR_ZP    flux * zeropoint error. Common to every flux of an exposure, so NOT part of FLUXCALERR.
-FLUXCALERR    quadrature sum of the first three
+FLUXERR_POS   from the uncertainty of the fitted position; only present if the position was fitted
+FLUXCALERR    quadrature sum of FIT, SRC, HOST and POS
 
 FLUX_FLAG is the block solver's flag for fluxes the data do not determine (0 is good, see campari.solver), and -1
 with the dense solver, which does not check. A flagged flux can have an infinite error.
@@ -42,6 +43,7 @@ from decam_cosmology.calibration.psf import DEFAULT_PHOT_STAMP, LANCZOS_A, parse
 from snappl.config import Config
 from snappl.logger import SNLogger
 
+from campari.decam import position as positions
 from campari.decam.bundle import read_stampset
 from campari.decam.image import DEFAULT_IGNORED_DQ_CODES, DECamStampImage
 from campari.decam.psf import PSFExGridPSF, PSFHandle
@@ -60,12 +62,17 @@ class BundleFit:
         solver does not provide it
     dropped : one row per epoch left out of the fit, with the reason
     model : campari's lightcurve model object
+    position : campari.decam.position.PositionFit, or None if the position was not to be fitted
+    flux_cov_position : the part of flux_cov that comes from the uncertainty of the fitted position, or None. It is
+        included in flux_cov. flux_cov - flux_cov_position is the covariance at a fixed position.
     """
 
     table: pd.DataFrame
     flux_cov: np.ndarray | None
     dropped: pd.DataFrame
     model: object = field(repr=False, default=None)
+    position: positions.PositionFit | None = None
+    flux_cov_position: np.ndarray | None = None
 
 
 @contextlib.contextmanager
@@ -173,11 +180,27 @@ def _warn_whole_spacing(spacing):
 
 
 def fit_stampset(stampset, band, mjd_start=None, mjd_end=None, ra=None, dec=None, config=None, overrides=None,
-                 object_type="SN", nprocs=1, intervals=None):
+                 object_type="SN", nprocs=1, intervals=None, fit_position=False):
     """Fit one band of a StampSet. See fit_bundle for the parameters. Returns a BundleFit."""
+    fits = fit_bands(stampset, [band], mjd_start, mjd_end, ra=ra, dec=dec, config=config, overrides=overrides,
+                     object_type=object_type, nprocs=nprocs, intervals=intervals, fit_position=fit_position)
+    if isinstance(fits[band], Exception):
+        raise fits[band]
+    return fits[band]
+
+
+def fit_bands(stampset, bands, mjd_start=None, mjd_end=None, ra=None, dec=None, config=None, overrides=None,
+              object_type="SN", nprocs=1, intervals=None, fit_position=False):
+    """Fit several bands of a StampSet.
+
+    With fit_position=True all bands share one fitted position. Otherwise they have nothing in common, and are
+    fitted at the input position. See fit_bundle for the other parameters.
+
+    Returns a dict band -> BundleFit, or the exception for a band that could not be fitted. The position is then fitted
+    to the remaining bands.
+    """
     ra = float(stampset.attrs["ra"] if ra is None else ra)
     dec = float(stampset.attrs["dec"] if dec is None else dec)
-    name = str(stampset.attrs.get("name", "unnamed"))
     if intervals is None:
         if mjd_start is None or mjd_end is None:
             raise ValueError("Give mjd_start and mjd_end, or intervals")
@@ -186,6 +209,34 @@ def fit_stampset(stampset, band, mjd_start=None, mjd_end=None, ra=None, dec=None
         raise ValueError("Give either mjd_start and mjd_end or intervals, not both")
     intervals = [(float(start), float(end)) for start, end in intervals]
 
+    fits = {}
+    with campari_config(config, overrides) as cfg:
+        opt = cfg.value("photometry.campari")
+        prepared = {}
+        for band in bands:
+            try:
+                sub, dropped, arguments = _fit_arguments(stampset, band, intervals, ra, dec, opt, object_type, nprocs)
+                run = _load_run_one_object()
+                if fit_position:
+                    prepared[band] = (sub, dropped, *run(**arguments, prepare_only=True))
+                else:
+                    fits[band] = _bundle_fit(sub, dropped, run(**arguments), opt)
+            except Exception as e:
+                fits[band] = e
+        if prepared:
+            settings = positions.PositionSettings.from_config((opt.get("decam") or {}).get("position"))
+            position = positions.fit_position([p[2] for p in prepared.values()], float(opt["pixel_scale"]), settings)
+            for band, (sub, dropped, problem, finish) in prepared.items():
+                extra = None
+                if position.moved:
+                    extra = positions.flux_covariance_from_position(problem.solution, position.cov)
+                fits[band] = _bundle_fit(sub, dropped, finish(), opt, position, extra)
+    return {band: fits[band] for band in bands}
+
+
+def _fit_arguments(stampset, band, intervals, ra, dec, opt, object_type, nprocs):
+    """(epochs to fit, table of dropped epochs, arguments of run_one_object) for one band."""
+    name = str(stampset.attrs.get("name", "unnamed"))
     sub = stampset.band(band)
     reason = drop_reasons(sub.epochs)
     usable = reason == ""
@@ -197,42 +248,53 @@ def fit_stampset(stampset, band, mjd_start=None, mjd_end=None, ra=None, dec=None
         raise ValueError(f"{name}: no usable {band}-band epochs ({len(dropped)} dropped)")
     in_window = in_intervals(sub.epochs["mjd"], intervals)
 
-    with campari_config(config, overrides) as cfg:
-        opt = cfg.value("photometry.campari")
-        grid = opt["grid_options"]
-        size = int(opt["cutout_size"])
-        if sub.stamp_size < size:
-            raise ValueError(f"{name}: stamps are {sub.stamp_size} px, smaller than cutout_size {size}")
-        if grid["type"] != "none" and np.all(in_window):
-            raise ValueError(f"{name}: no {band}-band epochs outside the supernova window, so the host and the "
-                             "supernova are degenerate")
+    grid = opt["grid_options"]
+    size = int(opt["cutout_size"])
+    if sub.stamp_size < size:
+        raise ValueError(f"{name}: stamps are {sub.stamp_size} px, smaller than cutout_size {size}")
+    if grid["type"] != "none" and np.all(in_window):
+        raise ValueError(f"{name}: no {band}-band epochs outside the supernova window, so the host and the "
+                         "supernova are degenerate")
 
-        if grid["type"] == "regular":
-            _warn_whole_spacing(float(grid["spacing"]))
-        stamp_mode, ignored = _pixel_rule(stampset.attrs, opt, name)
-        images = [DECamStampImage.from_stampset(sub, k, stamp_mode=stamp_mode, ignored_dq_codes=ignored)
-                  for k in range(len(sub))]
-        for image in images:
-            image.psf_handle = _crop_psf(image.psf_handle)
-        diaobj = SimpleNamespace(name=name, ra=ra, dec=dec, mjd_start=intervals[0][0], mjd_end=intervals[-1][1],
-                                 mjd_intervals=intervals)
-        gaussian_var = grid["gaussian_var"]
-        model = _load_run_one_object()(
-            diaobj=diaobj, object_type=object_type, image_list=images, size=size, band=band, fetch_SED=False,
-            sedlist=[None] * int(in_window.sum()),
-            subtract_background_method=opt["subtract_background_method"],
-            make_initial_guess=opt["make_initial_guess"], initial_flux_guess=opt["initial_flux_guess"],
-            weighting=opt["weighting"], method=opt["method"], grid_type=grid["type"], pixel=opt["pixel"],
-            spacing=grid["spacing"], percentiles=grid["percentiles"], subsize=grid["subsize"],
-            gaussian_var=gaussian_var if gaussian_var is not None and gaussian_var > 0 else None,
-            cutoff=grid["cutoff"], error_floor=grid["error_floor"], nprocs=nprocs)
-        table, flux_cov = _build_table(sub, model, size,
-                                       background_fitted=opt["subtract_background_method"] == "fit")
-    return BundleFit(table=table, flux_cov=flux_cov, dropped=dropped, model=model)
+    if grid["type"] == "regular":
+        _warn_whole_spacing(float(grid["spacing"]))
+    stamp_mode, ignored = _pixel_rule(stampset.attrs, opt, name)
+    images = [DECamStampImage.from_stampset(sub, k, stamp_mode=stamp_mode, ignored_dq_codes=ignored)
+              for k in range(len(sub))]
+    for image in images:
+        image.psf_handle = _crop_psf(image.psf_handle)
+    diaobj = SimpleNamespace(name=name, ra=ra, dec=dec, mjd_start=intervals[0][0], mjd_end=intervals[-1][1],
+                             mjd_intervals=intervals)
+    gaussian_var = grid["gaussian_var"]
+    arguments = dict(
+        diaobj=diaobj, object_type=object_type, image_list=images, size=size, band=band, fetch_SED=False,
+        sedlist=[None] * int(in_window.sum()),
+        subtract_background_method=opt["subtract_background_method"],
+        make_initial_guess=opt["make_initial_guess"], initial_flux_guess=opt["initial_flux_guess"],
+        weighting=opt["weighting"], method=opt["method"], grid_type=grid["type"], pixel=opt["pixel"],
+        spacing=grid["spacing"], percentiles=grid["percentiles"], subsize=grid["subsize"],
+        gaussian_var=gaussian_var if gaussian_var is not None and gaussian_var > 0 else None,
+        cutoff=grid["cutoff"], error_floor=grid["error_floor"], nprocs=nprocs)
+    return sub, dropped, arguments
 
 
-def _build_table(sub, model, size, background_fitted):
-    """Per-epoch table and SN-flux covariance, both on the FLUXCAL scale."""
+def _bundle_fit(sub, dropped, model, opt, position=None, position_cov=None):
+    """BundleFit from campari's model. position_cov is what the fitted position adds to the covariance of its fluxes."""
+    if position is not None and position_cov is None:
+        position_cov = np.zeros((0 if model.flux is None else len(model.flux),) * 2)
+    table, cov, extra = _build_table(sub, model, int(opt["cutout_size"]),
+                                     background_fitted=opt["subtract_background_method"] == "fit",
+                                     position_cov=position_cov)
+    return BundleFit(table=table, flux_cov=cov, dropped=dropped, model=model, position=position,
+                     flux_cov_position=extra)
+
+
+def _build_table(sub, model, size, background_fitted, position_cov=None):
+    """(per-epoch table, SN-flux covariance, its part from the position fit), all on the FLUXCAL scale.
+
+    position_cov : covariance added by the uncertainty of the fitted position, in the model's units; None if the
+        position was not to be fitted
+    """
     epochs = {(str(e["expnum"]), int(e["ccdnum"])): e for e in sub.epochs}
     cutouts = model.cutout_image_list
     n_total, n_det = len(cutouts), 0 if model.flux is None else len(model.flux)
@@ -286,7 +348,11 @@ def _build_table(sub, model, size, background_fitted):
                 host_var = max(np.sum(host * psf ** 2), 0.0) / psf2 ** 2
                 src_err = np.sqrt(src_var) / to_electrons * to_fluxcal
                 host_err = np.sqrt(host_var) / to_electrons * to_fluxcal
-        total = np.sqrt(fit_err ** 2 + src_err ** 2 + host_err ** 2)
+        pos_err = 0.0
+        if position_cov is not None:
+            pos_err = np.sqrt(position_cov[j, j]) * to_fluxcal if row["IN_WINDOW"] else np.nan
+            row["FLUXERR_POS"] = pos_err
+        total = np.sqrt(fit_err ** 2 + src_err ** 2 + host_err ** 2 + pos_err ** 2)
         row.update({
             "FLUXCAL": flux, "FLUXCALERR": total, "FLUX_OURS_BASESUB": flux, "FLUXERR_OURS_BASESUB": total,
             "FLUXERR_FIT": fit_err, "FLUXERR_SRC": src_err, "FLUXERR_HOST": host_err,
@@ -298,11 +364,17 @@ def _build_table(sub, model, size, background_fitted):
     # supernova epochs in that order, so the covariance needs no reordering.
     table = pd.DataFrame(rows).sort_values("MJD", kind="stable").reset_index(drop=True)
     cov = getattr(model, "flux_cov", None)
-    return table, None if cov is None else np.asarray(cov) * to_fluxcal ** 2
+    if cov is None:
+        return table, None, None
+    cov = np.asarray(cov) * to_fluxcal ** 2
+    if position_cov is None:
+        return table, cov, None
+    position_cov = position_cov * to_fluxcal ** 2
+    return table, cov + position_cov, position_cov
 
 
 def fit_bundle(bundle_path, band, mjd_start=None, mjd_end=None, ra=None, dec=None, config=None, overrides=None,
-               object_type="SN", nprocs=1, intervals=None):
+               object_type="SN", nprocs=1, intervals=None, fit_position=False):
     """Fit one band of a bundle file.
 
     Parameters
@@ -317,6 +389,7 @@ def fit_bundle(bundle_path, band, mjd_start=None, mjd_end=None, ra=None, dec=Non
     nprocs : processes used for model building
     intervals : list of disjoint (start, end) in time order, instead of mjd_start and mjd_end, if the supernova may have
         flux in several separate windows
+    fit_position : fit the position too, see campari.decam.position. RA and DEC in the table are the position used.
 
     Returns
     -------
@@ -325,7 +398,8 @@ def fit_bundle(bundle_path, band, mjd_start=None, mjd_end=None, ra=None, dec=Non
     its stamp mode and DQ rule are used, and a config with another weight cutoff is refused.
     """
     fit = fit_stampset(read_stampset(bundle_path), band, mjd_start, mjd_end, ra=ra, dec=dec, config=config,
-                       overrides=overrides, object_type=object_type, nprocs=nprocs, intervals=intervals)
+                       overrides=overrides, object_type=object_type, nprocs=nprocs, intervals=intervals,
+                       fit_position=fit_position)
     if len(fit.dropped):
         SNLogger.warning(f"{bundle_path} {band}: dropped {len(fit.dropped)} epochs: "
                          f"{fit.dropped['REASON'].value_counts().to_dict()}")
@@ -340,14 +414,18 @@ def save_table(table, path):
     return path
 
 
-def save_covariance(table, flux_cov, path):
-    """Write the SN-flux covariance as npz, with the EXPNUM, CCDNUM and MJD that label its rows."""
+def save_covariance(table, flux_cov, path, flux_cov_position=None):
+    """Write the SN-flux covariance as npz, with the EXPNUM, CCDNUM and MJD that label its rows.
+
+    If the position was fitted, flux_cov includes its uncertainty, and the file also holds that part alone.
+    """
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = table[table["IN_WINDOW"]]
     if np.shape(flux_cov) != (len(rows), len(rows)):
         raise ValueError(f"Covariance shape {np.shape(flux_cov)} does not match {len(rows)} supernova epochs")
-    np.savez(path, flux_cov=flux_cov, expnum=rows["EXPNUM"], ccdnum=rows["CCDNUM"], mjd=rows["MJD"],
+    extra = {} if flux_cov_position is None else {"flux_cov_position": flux_cov_position}
+    np.savez(path, flux_cov=flux_cov, **extra, expnum=rows["EXPNUM"], ccdnum=rows["CCDNUM"], mjd=rows["MJD"],
              zeropoint=FLUXCAL_ZP)
     return path
 

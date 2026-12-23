@@ -1,7 +1,8 @@
 """Fit many bundles.
 
     python -m campari.decam.fit_batch --bundles <dir> --windows <table> [<table> ...] --out-dir <dir>
-        [--fake-truth <shards>/fakes] [--names-file f] [--bands griz] [--config yaml] [--workers N] [--overwrite]
+        [--fit-position none|band|joint] [--fake-truth <shards>/fakes] [--names-file f] [--bands griz]
+        [--config yaml] [--workers N] [--overwrite]
 
 Windows of real targets come from campari.decam.windows, those of injected fakes from the fake plan. A name may be in
 one table only.
@@ -11,6 +12,9 @@ One fit per (target, band), written to the output directory as
     <name>_<band>.parquet    per-epoch table (campari.decam.runner)
     <name>_<band>_cov.npz    covariance of the supernova fluxes
     <name>_<band>.json       marker, written last: status, window, config digest, staging recipe, code version, time
+
+With --fit-position the marker also has the position (pos_ra, pos_dec, the one used), its offset from the input, the
+covariance of the fit in arcsec^2, and pos_status: "converged", or the reason why the input position was kept.
 
 Status is "done", "failed" (with the exception) or "skipped" (too few epochs). A rerun redoes a fit unless its
 marker says "done" for the same window and staging recipe. fit_config.json holds the config of the directory, and a
@@ -47,13 +51,13 @@ from concurrent.futures.process import BrokenProcessPool  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from campari.decam.bundle import read_stampset  # noqa: E402
-from campari.decam.runner import (campari_config, drop_reasons, fit_stampset, save_covariance,  # noqa: E402
-                                  save_table)
+from campari.decam.bundle import StampSet, read_stampset  # noqa: E402
+from campari.decam.runner import campari_config, drop_reasons, fit_bands, save_covariance, save_table  # noqa: E402
 from campari.decam.windows import in_intervals, parse_intervals, read_windows  # noqa: E402
 
 CONFIG_FILE = "fit_config.json"
 SUMMARY_FILE = "summary.csv"
+POSITION_MODES = ("none", "band", "joint")
 
 # Truth statuses of campari.decam.inject for epochs in which nothing was injected although the fake may be lit.
 NOT_INJECTED = ("no_donor", "no_zeropoint", "off_ccd")
@@ -120,10 +124,11 @@ class FakeTruth:
         return np.array([(int(e), int(c)) not in bad for e, c in zip(epochs["expnum"], epochs["ccdnum"])], dtype=bool)
 
 
-def effective_config(config=None, overrides=None):
+def effective_config(config=None, overrides=None, fit_position="none"):
     """(settings that affect the fit, their digest). Plotting and file-system settings are left out."""
     with campari_config(config, overrides) as cfg:
         settings = cfg.value("photometry.campari")
+    settings["fit_position"] = fit_position
     text = json.dumps(settings, sort_keys=True)
     return settings, hashlib.sha256(text.encode()).hexdigest()[:16]
 
@@ -160,17 +165,15 @@ def _uses_truth(window, job):
     return window["kind"] == "fake" and job["truth"] is not None
 
 
-def _fit_one(stampset, name, band, window, out_dir, job):
-    """Fit one (target, band) and write its files. Returns the marker."""
-    start = time.perf_counter()
+def _plan_fit(stampset, name, band, window, job):
+    """(marker, epochs of the band as a StampSet) for one fit. A marker with status "skipped" needs no fit."""
     marker = {"name": name, "band": band, "status": "failed", "kind": window["kind"], "source": window["source"],
               "mjd_start": window["mjd_start"], "mjd_end": window["mjd_end"], "intervals": window["intervals"],
               "fake_truth": _uses_truth(window, job), "recipe": str(stampset.attrs.get("recipe", "")),
-              "config_digest": job["digest"],
+              "config_digest": job["digest"], "position_bands": job["position_bands"],
               "code_version": job["code_version"], "n_epochs": 0, "n_window": 0, "n_anchor": 0, "n_dropped": 0,
               "n_not_injected": 0, "n_flagged": 0, "chi2_dof": None, "message": ""}
     is_star = window["kind"] == "star"
-    intervals = parse_intervals(window["intervals"])
     stampset = stampset.select(stampset.epochs["band"] == band.encode())
     if marker["fake_truth"]:
         injected = job["truth"].usable(name, stampset.epochs)
@@ -179,7 +182,7 @@ def _fit_one(stampset, name, band, window, out_dir, job):
     epochs = stampset.epochs
     usable = drop_reasons(epochs) == ""
     mjd = epochs["mjd"][usable]
-    n_window = int(np.sum(in_intervals(mjd, intervals)))
+    n_window = int(np.sum(in_intervals(mjd, parse_intervals(window["intervals"]))))
     marker |= {"n_epochs": len(mjd), "n_window": n_window, "n_anchor": len(mjd) - n_window,
                "n_dropped": int(np.sum(~usable))}
 
@@ -190,35 +193,86 @@ def _fit_one(stampset, name, band, window, out_dir, job):
         too_few = "no usable epochs in the window"
     elif not is_star and len(mjd) - n_window < job["min_anchor_epochs"]:
         too_few = f"{len(mjd) - n_window} usable epochs outside the window"
-
-    base = out_dir / f"{name}_{band}"
-    outputs = (base.with_name(base.name + ".parquet"), base.with_name(base.name + "_cov.npz"))
-    # Remove the old marker first, so that a crash cannot leave it describing new files.
-    marker_path = base.with_name(base.name + ".json")
-    marker_path.unlink(missing_ok=True)
     if too_few:
         marker |= {"status": "skipped", "message": too_few}
-    else:
+    return marker, stampset
+
+
+def _outputs(out_dir, name, band):
+    """Paths of the table, the covariance and the marker of one fit."""
+    return tuple(out_dir / f"{name}_{band}{suffix}" for suffix in (".parquet", "_cov.npz", ".json"))
+
+
+def _position_summary(fit):
+    """Marker entries that describe the position used and how it was fitted."""
+    position = fit.position
+    ra, dec = float(fit.model.diaobj.ra), float(fit.model.diaobj.dec)
+    summary = {"pos_ra": ra, "pos_dec": dec, "pos_status": "input"}
+    if position is None:
+        return summary
+    summary |= {"pos_status": position.status, "pos_east_arcsec": position.offset[0],
+                "pos_north_arcsec": position.offset[1], "pos_total_snr": position.total_snr,
+                "pos_n_epochs": position.n_epochs, "pos_iterations": position.iterations,
+                "pos_evaluations": position.evaluations, "pos_chi2_drop": position.chi2_drop}
+    if position.cov is not None:
+        # The covariance and offset of the attempt are kept even if it was rejected (pos_status is not "converged").
+        summary |= {"pos_fitted_east_arcsec": position.fitted_offset[0],
+                    "pos_fitted_north_arcsec": position.fitted_offset[1],
+                    "pos_var_east": float(position.cov[0, 0]), "pos_var_north": float(position.cov[1, 1]),
+                    "pos_cov_east_north": float(position.cov[0, 1])}
+    return summary
+
+
+def _fit_group(stampset, name, bands, window, out_dir, job):
+    """Fit bands that share a position (or a single band) and write their files. Returns their markers."""
+    start = time.perf_counter()
+    markers, parts = {}, []
+    for band in bands:
+        # Remove the old marker first, so that a crash cannot leave it describing new files.
+        _outputs(out_dir, name, band)[2].unlink(missing_ok=True)
+        markers[band], part = _plan_fit(stampset, name, band, window, job)
+        if markers[band]["status"] != "skipped":
+            parts.append(part)
+    ready = [band for band in bands if markers[band]["status"] != "skipped"]
+    fits = {}
+    if ready:
         overrides = dict(job["overrides"])
+        is_star = window["kind"] == "star"
         if is_star:
             overrides["photometry.campari.grid_options.type"] = "none"
-        fit = fit_stampset(stampset, band, intervals=intervals, config=job["config"], overrides=overrides,
-                           object_type="star" if is_star else "SN")
-        _write_atomic(outputs[0], lambda tmp: save_table(fit.table, tmp))
-        if fit.flux_cov is not None:
-            _write_atomic(outputs[1], lambda tmp: save_covariance(fit.table, fit.flux_cov, tmp))
-        # Fitted parameters: the well-determined scene directions, and a sky and a flux per image.
-        diagnostics = fit.model.solver_diagnostics or {}
-        n_scene = diagnostics.get("rank", len(fit.model.ra_grid))
-        dof = int(fit.table["NPIX"].sum()) - n_scene - len(fit.table) - n_window
-        marker |= {"status": "done", "n_flagged": int(np.sum(fit.table["FLUX_FLAG"] > 0)),
-                   "chi2_dof": float(fit.table["CHI2"].sum() / dof) if dof > 0 else None}
-    if marker["status"] != "done":
-        for path in outputs:
-            path.unlink(missing_ok=True)
-    marker["seconds"] = round(time.perf_counter() - start, 3)
-    _write_json(marker_path, marker)
-    return marker
+        fits = fit_bands(StampSet.concatenate(parts, attrs=stampset.attrs), ready,
+                         intervals=parse_intervals(window["intervals"]), config=job["config"], overrides=overrides,
+                         object_type="star" if is_star else "SN", fit_position=job["fit_position"] != "none")
+
+    done = []
+    for band in bands:
+        marker = markers[band]
+        fit = fits.get(band)
+        if isinstance(fit, Exception):
+            done.append(_failure(name, band, window, job, f"{type(fit).__name__}: {fit}",
+                                 "".join(traceback.format_exception(fit))))
+            continue
+        table_path, cov_path, marker_path = _outputs(out_dir, name, band)
+        if fit is None:
+            table_path.unlink(missing_ok=True)
+            cov_path.unlink(missing_ok=True)
+        else:
+            _write_atomic(table_path, lambda tmp: save_table(fit.table, tmp))
+            if fit.flux_cov is not None:
+                _write_atomic(cov_path, lambda tmp: save_covariance(fit.table, fit.flux_cov, tmp,
+                                                                    fit.flux_cov_position))
+            # Fitted parameters: the well-determined scene directions, and a sky and a flux per image.
+            diagnostics = fit.model.solver_diagnostics or {}
+            n_scene = diagnostics.get("rank", len(fit.model.ra_grid))
+            dof = int(fit.table["NPIX"].sum()) - n_scene - len(fit.table) - marker["n_window"]
+            marker |= {"status": "done", "n_flagged": int(np.sum(fit.table["FLUX_FLAG"] > 0)),
+                       "chi2_dof": float(fit.table["CHI2"].sum() / dof) if dof > 0 else None,
+                       **_position_summary(fit)}
+        # Bands fitted together share the time equally.
+        marker["seconds"] = round((time.perf_counter() - start) / max(len(ready), 1), 3)
+        _write_json(marker_path, marker)
+        done.append(marker)
+    return done
 
 
 def _failure(name, band, window, job, message, details=""):
@@ -233,14 +287,17 @@ def _failure(name, band, window, job, message, details=""):
     return marker
 
 
-def _is_finished(marker, window, recipe, job):
-    """True if a marker describes the fit that would be done now."""
-    base = pathlib.Path(job["out_dir"]) / f"{marker['name']}_{marker['band']}" if marker else None
-    return (marker is not None and marker["status"] == "done" and marker["config_digest"] == job["digest"]
-            and marker["recipe"] == recipe and marker["kind"] == window["kind"]
-            and marker.get("intervals") == window["intervals"]
+def _is_current(marker, window, recipe, job):
+    """True if a marker describes what would be done now, and nothing is left to do."""
+    if marker is None or marker["status"] not in ("done", "skipped"):
+        return False
+    if marker["status"] == "done" and \
+            not _outputs(pathlib.Path(job["out_dir"]), marker["name"], marker["band"])[0].exists():
+        return False
+    return (marker["config_digest"] == job["digest"] and marker["recipe"] == recipe
+            and marker["kind"] == window["kind"] and marker.get("intervals") == window["intervals"]
             and marker.get("fake_truth") == _uses_truth(window, job)
-            and base.with_name(base.name + ".parquet").exists())
+            and marker.get("position_bands", "") == job["position_bands"])
 
 
 def _bundle_recipe(path):
@@ -254,29 +311,33 @@ def _run_target(name, window, job):
     """All bands of one target. Never raises for a failed fit. Returns [(action, marker)]."""
     out_dir, bundle = pathlib.Path(job["out_dir"]), pathlib.Path(job["bundles"]) / f"{name}.h5"
     results = []
-    todo = list(job["bands"])
+    # Bands with a joint position are one unit of work: all are current, or all are fitted again.
+    groups = [list(job["bands"])] if job["fit_position"] == "joint" else [[band] for band in job["bands"]]
     try:
         if window is None:
             raise ValueError("the target is not in the windows table")
         if not job["overwrite"]:
             recipe = _bundle_recipe(bundle)
-            for band in job["bands"]:
-                marker = _read_json(out_dir / f"{name}_{band}.json")
-                if _is_finished(marker, window, recipe, job):
-                    results.append(("kept", marker))
-                    todo.remove(band)
-        if not todo:
+            for group in list(groups):
+                markers = [_read_json(_outputs(out_dir, name, band)[2]) for band in group]
+                # A lone skipped fit is looked at again, because the limits on epochs are not in the marker.
+                if all(_is_current(m, window, recipe, job) for m in markers) and \
+                        any(m["status"] == "done" for m in markers):
+                    results += [("kept" if m["status"] == "done" else "skipped", m) for m in markers]
+                    groups.remove(group)
+        if not groups:
             return results
         stampset = read_stampset(bundle)
     except Exception as e:
         return results + [("failed", _failure(name, band, window, job, f"{type(e).__name__}: {e}",
-                                              traceback.format_exc())) for band in todo]
-    for band in todo:
+                                              traceback.format_exc())) for group in groups for band in group]
+    for group in groups:
         try:
-            marker = _fit_one(stampset, name, band, window, out_dir, job)
+            markers = _fit_group(stampset, name, group, window, out_dir, job)
         except Exception as e:
-            marker = _failure(name, band, window, job, f"{type(e).__name__}: {e}", traceback.format_exc())
-        results.append((marker["status"], marker))
+            markers = [_failure(name, band, window, job, f"{type(e).__name__}: {e}", traceback.format_exc())
+                       for band in group]
+        results += [(marker["status"], marker) for marker in markers]
     return results
 
 
@@ -308,7 +369,7 @@ def _run_pool(tasks, job, workers):
 
 def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, overrides=None, workers=1,
               overwrite=False, min_epochs=10, min_anchor_epochs=5, min_star_epochs=1, write_summary=True,
-              progress=None, fake_truth=None):
+              progress=None, fake_truth=None, fit_position="none"):
     """Fit all bands of many targets. See the module docstring for the files written.
 
     Parameters
@@ -328,6 +389,8 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
     progress : optional callable, given a line of text for every target finished
     fake_truth : where the truth of injected fakes is, see FakeTruth (which is also accepted). None if no fakes are
         fitted, or if staging already gave the epochs without flux a nonzero status.
+    fit_position : "none" to fit fluxes at the bundle's position, "band" to fit a position in each band, "joint" to fit
+        one position to all bands of a target; see campari.decam.position
 
     Returns
     -------
@@ -343,12 +406,15 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
     names = sorted(p.stem for p in bundles.glob("*.h5")) if names is None else [str(n) for n in names]
     names = list(dict.fromkeys(names))
 
-    settings, digest = effective_config(config, overrides)
+    if fit_position not in POSITION_MODES:
+        raise ValueError(f"fit_position must be one of {POSITION_MODES}, not {fit_position!r}")
+    settings, digest = effective_config(config, overrides, fit_position)
     _claim_directory(out_dir, settings, digest)
     job = {"bundles": str(bundles), "out_dir": str(out_dir), "bands": list(bands), "config": config,
            "overrides": dict(overrides or {}), "digest": digest, "code_version": code_version(),
            "overwrite": overwrite, "min_epochs": min_epochs, "min_anchor_epochs": min_anchor_epochs,
-           "min_star_epochs": min_star_epochs,
+           "min_star_epochs": min_star_epochs, "fit_position": fit_position,
+           "position_bands": "".join(sorted(bands)) if fit_position == "joint" else "",
            "truth": fake_truth if fake_truth is None or isinstance(fake_truth, FakeTruth) else FakeTruth(fake_truth)}
 
     tasks = [(name, lookup.get(name)) for name in names]
@@ -400,6 +466,8 @@ def main(argv=None):
                         help="tables from campari.decam.windows and of the fake plan (windows_fake.csv)")
     parser.add_argument("--fake-truth", help="directory of faketruth_<expnum>.parquet, or one parquet of their rows")
     parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--fit-position", choices=POSITION_MODES, default="none",
+                        help="fit the position of the target: not at all, in each band, or jointly over bands")
     parser.add_argument("--names-file", help="text file with one target name per line; default every bundle")
     parser.add_argument("--bands", default="griz")
     parser.add_argument("--config", help="campari yaml; default campari/decam/decam_config.yaml")
@@ -416,7 +484,7 @@ def main(argv=None):
     results = fit_batch(args.bundles, args.windows, args.out_dir, names=names, bands=args.bands, config=args.config,
                         workers=args.workers, overwrite=args.overwrite, min_epochs=args.min_epochs,
                         min_anchor_epochs=args.min_anchor_epochs, min_star_epochs=args.min_star_epochs,
-                        fake_truth=args.fake_truth,
+                        fake_truth=args.fake_truth, fit_position=args.fit_position,
                         progress=lambda line: print(line, flush=True))
     if len(results) == 0:
         print("nothing to fit")

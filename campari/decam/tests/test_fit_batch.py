@@ -127,14 +127,14 @@ def test_a_failed_refit_leaves_no_stale_output(setup):
 
 
 def test_a_killed_worker_only_loses_its_target(setup, monkeypatch):
-    real = fb._fit_one
+    real = fb._fit_group
 
     def deadly(stampset, name, *args):
         if name == "sn2":
             os.kill(os.getpid(), signal.SIGKILL)
         return real(stampset, name, *args)
 
-    monkeypatch.setattr(fb, "_fit_one", deadly)  # inherited by the forked workers
+    monkeypatch.setattr(fb, "_fit_group", deadly)  # inherited by the forked workers
     results = fb.fit_batch(**setup, names=["sn1", "sn2", "blank1", "star1"], bands="g", workers=2)
     assert actions(results) == {("sn1", "g"): "done", ("sn2", "g"): "failed", ("blank1", "g"): "done",
                                 ("star1", "g"): "done"}
