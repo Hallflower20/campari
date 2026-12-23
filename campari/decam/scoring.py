@@ -35,6 +35,9 @@ because the saved matrix holds the fit (and position) terms only, not the source
     python -m campari.decam.scoring des    --fits <dir> [--fields S1 C3] [--out <dir>] ...
     python -m campari.decam.scoring debass --fits <dir> [--ladder delve-ps1] [--out <dir>] ...
 
+Both need the window table of the fits (``--windows``) and by default leave out every supernova that its blind
+columns mark (see ``excluded_targets``); ``--include-flagged`` keeps them.
+
 Both refuse to compare supernova fluxes without ``--i-confirm-settings-are-frozen <tag>``, which is recorded in
 the output; ``--dry-run`` needs no tag and reads no fluxes, only fit markers, epoch keys and quality flags.
 """
@@ -61,6 +64,8 @@ from decam_cosmology.validation.des_score import (
     leave_one_out_prediction,
 )
 from snappl.logger import SNLogger
+
+from campari.decam.windows import read_windows
 
 VALIDATION = Path("/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/validation")
 DEFAULT_BENCHMARK = VALIDATION / "des-5yr-harmonized-20261219" / "des10_5yr_2013_2017_matched_epochs.parquet"
@@ -180,6 +185,7 @@ class FitCollection(NamedTuple):
     covariances : {(SNID, band): (flux_cov, expnum, ccdnum)}
     epochs : every epoch of every fit table with its ``reason`` ("kept" or why not)
     digests : the config digests of the fits
+    excluded : {SNID: reasons} of the fitted supernovae left out of ``table`` (see ``excluded_targets``)
     """
 
     table: pd.DataFrame
@@ -187,6 +193,40 @@ class FitCollection(NamedTuple):
     covariances: dict
     epochs: pd.DataFrame
     digests: tuple
+    excluded: dict
+
+
+# column of the window table -> the value that leaves a supernova out
+EXCLUSION_FLAGS = {"has_pipeline_window": False, "coherent_dark_light": True, "dark_light_flag": True}
+
+
+def excluded_targets(windows):
+    """{name: "reason;reason"} of the supernovae of a window table that are left out of comparisons.
+
+    Parameters
+    ----------
+    windows : path, DataFrame or list of them
+        As written by ``campari.decam.windows``.
+
+    A supernova whose static scene holds its own light, or whose window sits on the wrong season, gets a biased
+    scene-model flux through no fault of the method.  The exclusion is by these three blind columns and nothing else:
+    ``has_pipeline_window`` false, ``coherent_dark_light`` true, ``dark_light_flag`` true.  They come from the SFFT
+    pipeline's own fluxes only; no DES or SMP flux and no comparison enters them.
+    """
+    table = read_windows(windows)
+    missing = [column for column in EXCLUSION_FLAGS if column not in table]
+    if missing:
+        raise ValueError(f"window table lacks {missing}: build it with campari.decam.windows (or add the columns with "
+                         "windows.dark_light), or include flagged targets explicitly")
+    table = table[table["kind"] == "sn"]
+    out = {}
+    for column, bad in EXCLUSION_FLAGS.items():
+        if table[column].isna().any():
+            raise ValueError(f"window table has supernovae without a value of {column}")
+        reason = f"no_{column[4:]}" if column == "has_pipeline_window" else column
+        for name in table.loc[table[column].astype(bool) == bad, "name"]:
+            out[name] = f"{out[name]};{reason}" if name in out else reason
+    return out
 
 
 DROP_REASONS = ("out_of_window", "rejected", "flagged", "bad_flux", "bad_error")
@@ -194,7 +234,7 @@ FIT_KEYS = ["MJD", "EXPNUM", "CCDNUM", "DETPOS", "IN_WINDOW", "FLUX_FLAG"]
 
 
 def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", keys_only=False,
-                 allow_mixed_config=False):
+                 allow_mixed_config=False, windows=None, include_flagged=False):
     """Read ``campari.decam.fit_batch`` outputs into the tables the scorer takes.
 
     Parameters
@@ -213,6 +253,10 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
         Read no flux or error column and no covariance; epochs are then judged by window and flags only.
     allow_mixed_config : bool
         Accept fits with different config digests.
+    windows : path, DataFrame or list of them, optional
+        The window table of the fits.  Required if any of the fits is of kind "sn", unless ``include_flagged``.
+    include_flagged : bool
+        Keep the supernovae that ``excluded_targets`` would leave out, and those not in the window table.
 
     Returns
     -------
@@ -286,6 +330,16 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
                 with np.load(cov_path) as f:
                     covariances[name, band] = (f["flux_cov"], f["expnum"], f["ccdnum"])
         summary.append(record)
+
+    excluded = {}
+    supernovae = sorted({name for (name, _), (_, marker) in markers.items() if marker.get("kind") == "sn"})
+    if supernovae and not include_flagged:
+        if windows is None:
+            raise ValueError("supernova fits need their window table to leave out flagged targets; give windows, or "
+                             "include_flagged=True")
+        flagged = excluded_targets(windows)
+        listed = set(read_windows(windows)["name"])
+        excluded = {n: flagged.get(n, "not_in_window_table") for n in supernovae if n in flagged or n not in listed}
     for name in dict.fromkeys(map(str, names or [])):
         for band in bands:
             if (name, band) not in markers and kinds is None:
@@ -300,9 +354,12 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
         epochs = pd.DataFrame(columns=["SNID", "band", "EXPNUM", "CCDNUM", "det", "MJD", "reason", *fluxes])
     epochs["NIGHT"] = night_of(epochs["MJD"])
     epochs["kind"] = "single"
-    table = epochs.loc[epochs["reason"] == "kept", columns].reset_index(drop=True)
+    table = epochs.loc[(epochs["reason"] == "kept") & ~epochs["SNID"].isin(list(excluded)), columns]
+    table = table.reset_index(drop=True)
     summary_columns = ["SNID", "band", "kind", "status", "message", "n_epochs", "n_kept", *DROP_REASONS]
-    return FitCollection(table, pd.DataFrame(summary, columns=summary_columns), covariances, epochs, digests)
+    summary = pd.DataFrame(summary, columns=summary_columns)
+    summary["excluded"] = summary["SNID"].map(excluded).fillna("")
+    return FitCollection(table, summary, covariances, epochs, digests, excluded)
 
 
 def _night_covariance(group, covariances):
@@ -902,12 +959,13 @@ def load_benchmark_keys(table=DEFAULT_BENCHMARK, cid_list=None):
     return frame.loc[frame["SNID"].isin(keep)].reset_index(drop=True)
 
 
-def des_coverage(bench, fits):
+def des_coverage(bench, fits, excluded=None):
     """Why each benchmark row would or would not be matched by ``fits``, from markers and epoch keys.
 
     Returns ``bench`` with a column ``coverage``: "matched", "no_fit" (no marker for the SN and band),
     "fit_skipped", "fit_failed", "epoch_not_in_fit", or the reason the epoch was dropped (``DROP_REASONS``;
-    for a night with several exposures, the reason of the last one in the order of ``DROP_REASONS``).
+    for a night with several exposures, the reason of the last one in the order of ``DROP_REASONS``).  A matched row
+    of a supernova in ``excluded`` reads "excluded_target".
     """
     out = bench.copy()
     status = fits.summary.set_index(["SNID", "band"])["status"].to_dict()
@@ -931,6 +989,8 @@ def des_coverage(bench, fits):
             reason = night.get((row.SNID, row.band, when, int(row.CCDNUM)))
         coverage.append("epoch_not_in_fit" if reason is None else "matched" if reason == "kept" else reason)
     out["coverage"] = coverage
+    if excluded:
+        out.loc[(out["coverage"] == "matched") & out["SNID"].isin(list(excluded)), "coverage"] = "excluded_target"
     return out
 
 
@@ -974,24 +1034,47 @@ def _fit_lines(fits):
     ]
 
 
+def _exclusion_lines(excluded, record):
+    """Summary lines, run record and table of the targets left out."""
+    record["excluded"] = excluded
+    counts = pd.Series([r for reasons in excluded.values() for r in reasons.split(";")], dtype=str).value_counts()
+    lines = [f"targets left out by the blind window flags: {len(excluded)}; by reason: {counts.to_dict()}"]
+    lines += [f"  {name}: {reasons}" for name, reasons in list(excluded.items())[:40]]
+    if len(excluded) > 40:
+        lines.append(f"  ... and {len(excluded) - 40} more (excluded.csv, run.json)")
+    return lines, pd.DataFrame(list(excluded.items()), columns=["SNID", "reasons"])
+
+
 def _run_des(args, record):
     names_of = load_benchmark_keys(args.benchmark, args.cids)
     if args.fields:
         names_of = names_of[names_of["FIELD"].isin(args.fields)].reset_index(drop=True)
     # only the files of benchmark supernovae are opened
     fits = collect_fits(args.fits, names=sorted(set(names_of["SNID"])), keys_only=args.dry_run,
-                        allow_mixed_config=args.allow_mixed_config)
+                        allow_mixed_config=args.allow_mixed_config, windows=args.windows,
+                        include_flagged=args.include_flagged)
+    # flagged supernovae of the benchmark, fitted or not
+    flagged = {} if args.include_flagged else excluded_targets(args.windows)
+    flagged = {n: r for n, r in flagged.items() if n in set(names_of["SNID"])} | fits.excluded
     record["config_digests"] = list(fits.digests)
     lines = [f"DES {'DRY RUN (no fluxes read)' if args.dry_run else 'scores'}; fits: {' '.join(args.fits)}",
              f"fields: {' '.join(args.fields) if args.fields else 'all'}", *_fit_lines(fits)]
-    rows = des_coverage(names_of, fits)
+    everything = des_coverage(names_of, fits)
+    rows = des_coverage(names_of, fits, flagged)
     fitted_ccds = sorted(set(fits.epochs["CCDNUM"].astype(int)))
     on_ccds = rows[rows["CCDNUM"].isin(fitted_ccds)]
     tables = {"fit_summary": fits.summary}
+    exclusion, tables["excluded"] = _exclusion_lines(flagged, record)
+    tables["coverage_without_exclusion_band"] = coverage_table(everything, ["band"])
+    lines += exclusion
+    lines.append(f"\nwithout the exclusion: benchmark rows {len(everything)}, matched "
+                 f"{int((everything['coverage'] == 'matched').sum())}")
+    lines.append(_show(tables["coverage_without_exclusion_band"]))
     for label, frame in (("all", rows), ("fitted_ccds", on_ccds)):
         for name, by in (("band", ["band"]), ("field_match", ["FIELD", "match"])):
             tables[f"coverage_{label}_{name}"] = coverage_table(frame, by) if len(frame) else pd.DataFrame()
-    lines.append(f"\nbenchmark rows: {len(rows)}, matched {int((rows['coverage'] == 'matched').sum())}")
+    lines.append(f"\nwith the exclusion: benchmark rows {len(rows)}, matched "
+                 f"{int((rows['coverage'] == 'matched').sum())}")
     lines += ["coverage by band:", _show(tables["coverage_all_band"])]
     lines += ["coverage by field and match type:", _show(tables["coverage_all_field_match"])]
     lines.append(f"\nrows on the CCDs present in the fits ({' '.join(map(str, fitted_ccds))}): {len(on_ccds)}")
@@ -1015,15 +1098,19 @@ def _run_des(args, record):
 def _run_debass(args, record):
     sfft = load_debass_sfft(args.ladder, points=args.points, keys_only=args.dry_run)
     fits = collect_fits(args.fits, names=sorted(set(sfft["SNID"])), keys_only=args.dry_run,
-                        allow_mixed_config=args.allow_mixed_config)
+                        allow_mixed_config=args.allow_mixed_config, windows=args.windows,
+                        include_flagged=args.include_flagged)
     record.update(config_digests=list(fits.digests), ladder=args.ladder, sfft_counts=sfft.attrs.get("counts"))
     fitted = set(fits.summary.loc[fits.summary["status"] != "missing", "SNID"])
-    reference = sfft[sfft["SNID"].isin(fitted)].reset_index(drop=True)
+    everything = sfft[sfft["SNID"].isin(fitted)].reset_index(drop=True)
+    reference = everything[~everything["SNID"].isin(list(fits.excluded))].reset_index(drop=True)
     lines = [f"DEBASS {'DRY RUN (no fluxes read)' if args.dry_run else 'SMP - SFFT'}; fits: {' '.join(args.fits)}",
              f"ladder: {args.ladder}; SFFT counts: {sfft.attrs.get('counts')}", *_fit_lines(fits),
              f"SFFT targets with a fit attempted: {len(fitted)} of {sfft['SNID'].nunique()}; "
              f"comparison is restricted to them ({len(reference)} SFFT rows)"]
     tables = {"fit_summary": fits.summary}
+    exclusion, tables["excluded"] = _exclusion_lines(fits.excluded, record)
+    lines += exclusion
     if args.dry_run:
         # join on keys alone: unit placeholders stand in for the fluxes, which were not read
         joined, smp_only, sfft_only = join_pair(fits.table.assign(FLUXCAL=1.0, FLUXCALERR=1.0),
@@ -1031,7 +1118,11 @@ def _run_debass(args, record):
         count = lambda frame: frame.groupby("band").size()  # noqa: E731
         coverage = pd.DataFrame({"both": count(joined), "smp_only": count(smp_only), "sfft_only": count(sfft_only)})
         tables["coverage_band"] = coverage.fillna(0).astype(int).rename_axis("band").reset_index()
-        lines += ["\nrows by band:", _show(tables["coverage_band"])]
+        unfiltered = fits.epochs[fits.epochs["reason"] == "kept"].assign(FLUXCAL=1.0, FLUXCALERR=1.0)
+        both = count(join_pair(unfiltered, everything.assign(FLUXCAL=1.0, FLUXCALERR=1.0))[0])
+        tables["coverage_without_exclusion_band"] = both.rename("both").rename_axis("band").reset_index()
+        lines += ["\nrows by band, with the exclusion:", _show(tables["coverage_band"]),
+                  "rows in both without the exclusion:", _show(tables["coverage_without_exclusion_band"])]
         return tables, lines
     for selection in ("loo", "mean"):
         scores, completeness = score_pair(fits, reference, selection=selection, n_boot=args.n_boot)
@@ -1054,6 +1145,9 @@ def main(argv=None):
                          help="git tag of the frozen configuration; required to compare supernova fluxes")
         sub.add_argument("--dry-run", action="store_true", help="coverage only; reads no fluxes")
         sub.add_argument("--allow-mixed-config", action="store_true")
+        sub.add_argument("--windows", nargs="+", help="window table(s) the fits were made with")
+        sub.add_argument("--include-flagged", action="store_true",
+                         help="keep supernovae marked by the window table's blind flags")
         sub.add_argument("--n-boot", type=int, default=N_BOOT)
     des.add_argument("--fields", nargs="+", help="DES fields, e.g. S1 C3")
     des.add_argument("--benchmark", default=DEFAULT_BENCHMARK)
@@ -1066,8 +1160,11 @@ def main(argv=None):
     if not args.dry_run and not tag:
         parser.error("refusing to compare supernova fluxes: the fit settings must first be frozen. Give "
                      "--i-confirm-settings-are-frozen <git tag of the frozen configuration>, or use --dry-run")
+    if not (args.windows or args.include_flagged):
+        parser.error("give --windows <table of the fits> so that flagged supernovae are left out, or --include-flagged")
     record = {"command": args.command, "dry_run": args.dry_run, "frozen_tag": tag or None, "fits": args.fits,
-              "n_boot": args.n_boot, "argv": list(sys.argv[1:] if argv is None else argv)}
+              "windows": args.windows, "include_flagged": args.include_flagged, "n_boot": args.n_boot,
+              "argv": list(sys.argv[1:] if argv is None else argv)}
     tables, lines = (_run_des if args.command == "des" else _run_debass)(args, record)
     lines.insert(1, f"settings frozen tag: {tag or 'none (dry run)'}")
     _write(args.out, tables, lines, record)

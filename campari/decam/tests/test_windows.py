@@ -21,8 +21,23 @@ def products(tmp_path):
     pd.DataFrame({"SNID": ["BOX1", "BOX2", "BOX3"]}).to_csv(tmp_path / "sample.csv", index=False)
     pd.DataFrame({"REQ": ["BOX1", "BOX2", "BOX3", "BOX4"], "SNID": ["101", "102", "103", "104"]}).to_parquet(
         tmp_path / "association.parquet")
+    # Noise of zero mean in the season of 56500 (dark for every object).
+    points_table([("BOX1", 56500.0, 0.0), ("BOX3", 56480.0, 0.0)]).to_parquet(tmp_path / "points.parquet")
     return {"light_windows": tmp_path / "windows.parquet", "measured": tmp_path / "sample.csv",
-            "association": tmp_path / "association.parquet"}
+            "association": tmp_path / "association.parquet", "points": tmp_path / "points.parquet"}
+
+
+def points_table(seasons, n=20, batch="a"):
+    """Pipeline-like measurements: for each (box, first MJD, flux in units of the error) n nights in g and r, the
+    flux alternating by one error about that level."""
+    rows = []
+    for box, start, level in seasons:
+        for band in "gr":
+            for k in range(n):
+                rows.append({"SNID": box, "BATCH": batch, "band": band, "MJD": start + k, "HAS_BASELINE": True,
+                             "FLUX_OURS_BASESUB": 10.0 * (level + (-1) ** k), "E_OURS": 10.0,
+                             "BASELINE_OURS_ERR": 0.0})
+    return pd.DataFrame(rows)
 
 
 TARGETS = pd.DataFrame({"name": ["101", "102", "103", "104", "S1", "B1"],
@@ -32,9 +47,14 @@ TARGETS = pd.DataFrame({"name": ["101", "102", "103", "104", "S1", "B1"],
 def test_sources_and_envelopes(products):
     table = windows.make_windows(TARGETS, **products).set_index("name")
     assert list(table["source"]) == ["pipeline", "undetected", "pipeline", "unmeasured", "star", "blank"]
-    assert tuple(table.loc["101", ["mjd_start", "mjd_end"]]) == (56940.5, 58210.5)
-    assert table.loc["101", "intervals"] == "56940.5:57410.5;57940.5:58210.5"
-    assert tuple(table.loc["103", ["mjd_start", "mjd_end"]]) == (56540.5, 56810.5)
+    assert tuple(table.loc["101", ["mjd_start", "mjd_end"]]) == (56940.5, 58310.5)
+    assert table.loc["101", "intervals"] == "56940.5:57510.5;57940.5:58310.5"
+    assert tuple(table.loc["103", ["mjd_start", "mjd_end"]]) == (56540.5, 56910.5)
+    assert list(table["has_pipeline_window"]) == [True, False, True, False, False, False]
+    assert not table["dark_light_flag"].any() and not table["n_lit_seasons_freed"].any()
+    assert not table["coherent_dark_light"].any() and not table["coherent_dark_dip"].any()
+    assert set(table["window_rule"]) == {
+        "pad60/300; nothing freed; flags: season S>=3 or 3 nights within 30 d beyond S/N 5"}
     assert table.loc["S1", "mjd_start"] == 0 and table.loc["S1", "mjd_end"] > 60000
     for name in ("102", "104", "B1"):
         assert tuple(table.loc[name, ["mjd_start", "mjd_end"]]) == windows.pseudo_season(name)
@@ -112,7 +132,7 @@ def test_reading_several_tables(products, tmp_path):
     table = windows.read_windows([tmp_path / "real.csv", tmp_path / "fake.csv"]).set_index("name")
     assert len(table) == 8
     assert table.loc["F2", "kind"] == "fake" and table.loc["F2", "intervals"] == "2.0:20.25"
-    assert table.loc["101", "intervals"] == "56940.5:57410.5;57940.5:58210.5"
+    assert table.loc["101", "intervals"] == "56940.5:57510.5;57940.5:58310.5"
     pd.testing.assert_frame_equal(windows.read_windows(real), real)
 
     clash = fake.assign(name=["F3", "101"])
@@ -132,3 +152,94 @@ def test_interval_helpers():
     assert windows.parse_intervals(windows.format_intervals(pairs)) == pairs
     np.testing.assert_array_equal(windows.in_intervals([0.9, 1.0, 2.5, 3.0, 57000.5], pairs), [0, 1, 1, 0, 1])
     assert windows.merge_intervals([5, 0, 3], [6, 3, 4]) == [(0.0, 4.0), (5.0, 6.0)]
+
+
+def test_padding_is_a_parameter(products):
+    table = windows.make_windows(TARGETS, pad_before=60, pad_after=200, **products).set_index("name")
+    assert table.loc["101", "intervals"] == "56940.5:57410.5;57940.5:58210.5"  # the pipeline's own windows
+    table = windows.make_windows(TARGETS, pad_before=100, pad_after=200, **products).set_index("name")
+    assert table.loc["103", "mjd_start"] == 56500.5
+    assert table["window_rule"].str.startswith("pad100/200; nothing freed;").all()
+
+
+def season_s(level, n=20):
+    """S of one season of points_table: two bands of n nights, scatter of one error about `level` errors."""
+    chi2 = max(n / (n - 1), 1.0)
+    return np.sqrt(2) * level * np.sqrt(n / chi2)
+
+
+@pytest.mark.parametrize("level, freed, flagged", [(2.0, True, False), (0.65, False, True), (0.3, False, False),
+                                                   (-2.0, False, False)])
+def test_lit_seasons(products, level, freed, flagged):
+    """A season's S is about 6.16 * level: level 2 is freed (S 12), 0.65 only flagged (S 4), 0.3 neither."""
+    start = 56500.0  # the season of 1 July 2013, before the window of 103
+    points_table([("BOX3", start, level)]).to_parquet(products["points"])
+    default = windows.make_windows(TARGETS, **products).set_index("name").loc["103"]
+    assert default["intervals"] == "56540.5:56910.5" and default["n_lit_seasons_freed"] == 0  # nothing freed
+    assert default["dark_light_flag"] == (freed or flagged)
+    table = windows.make_windows(TARGETS, free_threshold=5, **products).set_index("name")
+    row = table.loc["103"]
+    assert row["window_rule"].startswith("pad60/300; seasons freed at S>=5;")
+    assert row["n_lit_seasons_freed"] == int(freed)
+    assert row["dark_light_flag"] == flagged
+    if freed:
+        # the whole season 2013-07-01 to 2014-06-30 is free, and no other season is left to measure
+        assert row["intervals"].startswith("56474.0:") and np.isnan(row["dark_light_S_max"])
+    else:
+        assert row["intervals"] == "56540.5:56910.5"
+        assert row["dark_light_S_max"] == pytest.approx(season_s(level))
+
+
+def test_season_light_ignores_window_epochs_and_adds_baseline_error(products):
+    points = points_table([("BOX3", 56500.0, 2.0)])
+    assert windows.season_light(points, [(56474.0, 56600.0)]) == []
+    (start, end, s), = windows.season_light(points, [(57000.0, 57100.0)])
+    assert (start, round(end)) == (56474.0, 56839) and s == pytest.approx(season_s(2.0))
+    shared = points.assign(BASELINE_OURS_ERR=10.0)  # an error of one epoch that does not average down
+    assert windows.season_light(shared, [(57000.0, 57100.0)])[0][2] < 0.3 * s
+
+
+def test_object_without_a_window_is_flagged_but_not_changed(products):
+    points_table([("BOX2", 56500.0, 3.0)]).to_parquet(products["points"])
+    table = windows.make_windows(pd.DataFrame({"name": ["102"], "kind": "sn"}), seasons=[2016], **products)
+    row = table.iloc[0]
+    assert row["source"] == "undetected" and not row["has_pipeline_window"]
+    assert (row["mjd_start"], row["mjd_end"]) == windows.pseudo_season("102", seasons=[2016])
+    assert row["n_lit_seasons_freed"] == 0 and row["dark_light_flag"]
+
+
+def test_points_without_baseline_are_not_used(products):
+    points_table([("BOX3", 56500.0, 3.0)]).assign(HAS_BASELINE=False).to_parquet(products["points"])
+    table = windows.make_windows(TARGETS, **products).set_index("name")
+    assert np.isnan(table.loc["103", "dark_light_S_max"]) and table.loc["103", "n_lit_seasons_freed"] == 0
+
+
+def bright_nights(sign, nights):
+    """g and r measurements of BOX3, zero except ``sign`` * 8 errors on the given MJDs."""
+    points = points_table([("BOX3", 56500.0, 0.0)], n=60)
+    points["FLUX_OURS_BASESUB"] = np.where(points["MJD"].isin(nights), sign * 80.0, points["FLUX_OURS_BASESUB"] * 0.1)
+    return points
+
+
+def test_clustered_nights():
+    assert windows.clustered_nights([1, 10, 31]).tolist() == [1, 10, 31]
+    assert windows.clustered_nights([1, 10, 32]).tolist() == []
+    assert windows.clustered_nights([1, 2, 3, 100, 101]).tolist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize("sign, name, other", [(1, "light", "dip"), (-1, "dip", "light")])
+def test_coherent_dark_light_and_dip(products, sign, name, other):
+    bright_nights(sign, [56502.0, 56510.0, 56529.0, 56555.0]).to_parquet(products["points"])
+    row = windows.make_windows(TARGETS, **products).set_index("name").loc["103"]
+    assert row[f"coherent_dark_{name}"] and not row[f"coherent_dark_{other}"]
+    assert row[f"n_coherent_{name}_nights"] == 3 and row[f"coherent_{name}_range"] == "2013-07-28..2013-08-24"
+    assert row[f"coherent_{other}_range"] == "-"
+    assert row["intervals"] == "56540.5:56910.5"  # no window is altered
+    row = windows.make_windows(TARGETS, coherent_nights=4, **products).set_index("name").loc["103"]
+    assert not row[f"coherent_dark_{name}"]
+
+
+def test_coherent_light_ignores_window_epochs(products):
+    points = bright_nights(1, [56502.0, 56510.0, 56529.0])
+    assert windows.dark_light(points, [(56500.0, 56520.0)])["coherent_dark_light"] is False
+    assert windows.dark_light(None, [(56500.0, 56520.0)])["coherent_light_range"] == "-"

@@ -234,6 +234,15 @@ def write_fit(directory, name, band, epochs, correlation=0.0, digest="abc", cov=
                  ccdnum=window["CCDNUM"], mjd=window["MJD"])  # fmt: skip
 
 
+def write_windows(path, targets):
+    """A window table; ``targets``: name -> columns that differ from an unflagged pipeline window."""
+    rows = [{"name": name, "kind": "sn", "mjd_start": 58000.0, "mjd_end": 60000.0, "source": "pipeline",
+             "intervals": "58000.0:60000.0", "has_pipeline_window": True, "coherent_dark_light": False,
+             "dark_light_flag": False, **extra} for name, extra in targets.items()]  # fmt: skip
+    pd.DataFrame(rows).to_csv(path, index=False)
+    return path
+
+
 def night_of_epochs():
     return [{"mjd": 59000.20, "expnum": 1, "flux": 10.0, "err": 1.0},
             {"mjd": 59000.21, "expnum": 2, "flux": 20.0, "err": 2.0}]  # fmt: skip
@@ -241,7 +250,7 @@ def night_of_epochs():
 
 def test_combine_epochs_uses_covariance(tmp_path):
     write_fit(tmp_path / "f", "11", "g", night_of_epochs(), correlation=0.4)
-    fits = scoring.collect_fits(tmp_path / "f")
+    fits = scoring.collect_fits(tmp_path / "f", include_flagged=True)
     flux, err, weighting = scoring.combine_epochs(fits.table, fits.covariances)
     inverse = np.linalg.inv(np.array([[1.0, 0.8], [0.8, 4.0]]))  # diagonal is FLUXCALERR**2
     one = np.ones(2)
@@ -255,7 +264,7 @@ def test_combine_epochs_uses_covariance(tmp_path):
 
 def test_missing_covariance_falls_back(tmp_path):
     write_fit(tmp_path / "f", "11", "g", night_of_epochs(), cov=False)
-    fits = scoring.collect_fits(tmp_path / "f")
+    fits = scoring.collect_fits(tmp_path / "f", include_flagged=True)
     nightly = scoring.combine_nightly(fits.table, fits.covariances)
     assert nightly["weighting"].tolist() == ["diagonal_fallback"]
     assert nightly["FLUXCAL"].iloc[0] == pytest.approx(12.0)
@@ -267,13 +276,13 @@ def test_collect_fits_drops_and_counts(tmp_path):
     epochs[3]["flux"], epochs[4]["err"] = np.nan, np.inf
     write_fit(tmp_path / "f", "11", "g", epochs, cov=False)
     write_fit(tmp_path / "f", "11", "r", epochs, status="failed")
-    fits = scoring.collect_fits(tmp_path / "f", names=["11", "99"], bands="gr")
+    fits = scoring.collect_fits(tmp_path / "f", names=["11", "99"], bands="gr", include_flagged=True)
     assert fits.table["EXPNUM"].tolist() == [5]
     summary = fits.summary.set_index(["SNID", "band"])
     assert summary.loc[("11", "g"), list(scoring.DROP_REASONS)].tolist() == [1, 1, 1, 1, 1]
     assert summary.loc[("11", "r"), "status"] == "failed"
     assert summary.loc[("99", "g"), "status"] == "missing"
-    keys = scoring.collect_fits(tmp_path / "f", keys_only=True)
+    keys = scoring.collect_fits(tmp_path / "f", keys_only=True, include_flagged=True)
     assert "FLUXCAL" not in keys.table and "FLUXCAL" not in keys.epochs and keys.covariances == {}
 
 
@@ -281,11 +290,11 @@ def test_mixed_config_refused(tmp_path):
     write_fit(tmp_path / "a", "11", "g", night_of_epochs(), digest="x")
     write_fit(tmp_path / "b", "12", "g", night_of_epochs(), digest="y")
     with pytest.raises(ValueError, match="config digests"):
-        scoring.collect_fits([tmp_path / "a", tmp_path / "b"])
-    mixed = scoring.collect_fits([tmp_path / "a", tmp_path / "b"], allow_mixed_config=True)
+        scoring.collect_fits([tmp_path / "a", tmp_path / "b"], include_flagged=True)
+    mixed = scoring.collect_fits([tmp_path / "a", tmp_path / "b"], allow_mixed_config=True, include_flagged=True)
     assert mixed.digests == ("x", "y")
     with pytest.raises(ValueError, match="is fitted in"):
-        scoring.collect_fits([tmp_path / "a", tmp_path / "a"])
+        scoring.collect_fits([tmp_path / "a", tmp_path / "a"], include_flagged=True)
 
 
 def write_des(tmp_path):
@@ -312,8 +321,9 @@ def write_des(tmp_path):
                                 {"mjd": 59004.20, "expnum": 3, "flux": 98.0, "err": 1.0, "used": False}],
               correlation=0.3)  # fmt: skip
     write_fit(fits, "11", "r", [{"mjd": 59000.22, "expnum": 5, "flux": 98.0, "err": 1.0}])
+    write_windows(tmp_path / "windows.csv", {"11": {}})
     return ["des", "--fits", str(fits), "--benchmark", str(tmp_path / "rows.parquet"), "--cids",
-            str(tmp_path / "cids.csv")]  # fmt: skip
+            str(tmp_path / "cids.csv"), "--windows", str(tmp_path / "windows.csv")]  # fmt: skip
 
 
 def test_cli_refuses_without_confirmation(tmp_path, capsys, monkeypatch):
@@ -370,7 +380,8 @@ def test_cli_debass_end_to_end(tmp_path):
     epochs = [{"mjd": 59000.2 + 4 * n + 0.01 * k, "expnum": 10 * n + k, "flux": 98.0, "err": 1.0}
               for n in range(5) for k in range(2)]  # fmt: skip
     write_fit(fits, "2021a", "g", epochs)
-    arguments = ["debass", "--fits", str(fits), "--points", str(points), "--n-boot", "5"]
+    table = write_windows(tmp_path / "windows.csv", {"2021a": {}})
+    arguments = ["debass", "--fits", str(fits), "--points", str(points), "--windows", str(table), "--n-boot", "5"]
     assert scoring.main(arguments + ["--dry-run", "--out", str(tmp_path / "dry")]) == 0
     assert pd.read_csv(tmp_path / "dry" / "coverage_band.csv")["both"].tolist() == [5]
     out = tmp_path / "out"
@@ -378,3 +389,40 @@ def test_cli_debass_end_to_end(tmp_path):
     assert json.loads((out / "run.json").read_text())["weighting"] == {"covariance": 5}
     scores = pd.read_csv(out / "scores_loo.csv").set_index(["snr_min", "band"])
     assert scores.loc[(10, "g"), "median_mmag"] == pytest.approx(0.02 * scoring.MMAG)
+
+
+def test_flagged_supernovae_are_excluded(tmp_path):
+    fits = tmp_path / "f"
+    for name in ("11", "12", "13", "14", "15"):
+        write_fit(fits, name, "g", night_of_epochs())
+    table = write_windows(tmp_path / "w.csv", {
+        "11": {}, "12": {"has_pipeline_window": False, "source": "unmeasured"}, "13": {"coherent_dark_light": True},
+        "14": {"dark_light_flag": True, "coherent_dark_light": True}})  # fmt: skip
+    with pytest.raises(ValueError, match="window table"):
+        scoring.collect_fits(fits)
+    kept = scoring.collect_fits(fits, windows=table)
+    assert set(kept.table["SNID"]) == {"11"}
+    assert kept.excluded == {"12": "no_pipeline_window", "13": "coherent_dark_light",
+                             "14": "coherent_dark_light;dark_light_flag", "15": "not_in_window_table"}
+    assert set(kept.summary.loc[kept.summary["excluded"] != "", "SNID"]) == {"12", "13", "14", "15"}
+    assert set(scoring.collect_fits(fits, windows=table, include_flagged=True).table["SNID"]) == {
+        "11", "12", "13", "14", "15"}
+    old = pd.read_csv(table).drop(columns="coherent_dark_light")
+    with pytest.raises(ValueError, match="lacks"):
+        scoring.excluded_targets(old)
+
+
+def test_cli_exclusion_in_dry_run_and_record(tmp_path):
+    arguments = write_des(tmp_path)
+    write_windows(tmp_path / "windows.csv", {"11": {"coherent_dark_light": True}})
+    assert scoring.main(arguments + ["--dry-run", "--out", str(tmp_path / "dry")]) == 0
+    with_flags = pd.read_csv(tmp_path / "dry" / "coverage_all_band.csv").set_index("band")
+    without = pd.read_csv(tmp_path / "dry" / "coverage_without_exclusion_band.csv").set_index("band")
+    assert with_flags.loc["g", "matched"] == 0 and with_flags.loc["g", "excluded_target"] == 1
+    assert without.loc["g", "matched"] == 1
+    assert json.loads((tmp_path / "dry" / "run.json").read_text())["excluded"] == {"11": "coherent_dark_light"}
+    assert scoring.main(arguments + ["--dry-run", "--include-flagged", "--out", str(tmp_path / "all")]) == 0
+    assert pd.read_csv(tmp_path / "all" / "coverage_all_band.csv").set_index("band").loc["g", "matched"] == 1
+    without_table = arguments[: arguments.index("--windows")]
+    with pytest.raises(SystemExit):
+        scoring.main(without_table + ["--dry-run"])
