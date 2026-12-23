@@ -254,3 +254,46 @@ def test_validation_position_error(tmp_path):
     assert config["validate_position_error_px"] == 0.5
     with pytest.raises(ValueError, match="Use another"):
         fb.fit_batch(**run, out_dir=tmp_path / "exact", validate_position_error_px=0.5)
+
+
+def test_input_positions_from_a_table(tmp_path):
+    """A table of input positions replaces the bundle's position: the same offset given through the table and through
+    the validation error leads to the same fit, and the position fit undoes it."""
+    stampset, _ = simulate(seed=12, light=triangle_lightcurve(1500.0, 100.0, 130.0, 200.0))
+    write_stampset(tmp_path / "bundles" / "SIM0001.h5", stampset, "bundle")
+    windows = pd.DataFrame({"name": ["SIM0001"], "mjd_start": 100.0, "mjd_end": 200.0, "source": "x"})
+    run = {"bundles": tmp_path / "bundles", "windows": windows, "overrides": SMALL, "bands": "r"}
+    east, north = fb.validation_offset("SIM0001", 0.5, 0)
+    ra, dec = float(stampset.attrs["ra"]), float(stampset.attrs["dec"])
+    scale = PIXEL_SCALE / 3600
+    table = pd.DataFrame({"name": ["SIM0001", "OTHER"], "ra": [ra + east * scale / np.cos(np.radians(dec)), 0.0],
+                          "dec": [dec + north * scale, 0.0], "source": ["test", "unused"]})
+
+    for mode in ("none", "band"):
+        fb.fit_batch(**run, out_dir=tmp_path / f"error_{mode}", validate_position_error_px=0.5, fit_position=mode)
+        fb.fit_batch(**run, out_dir=tmp_path / f"table_{mode}", positions=table, fit_position=mode)
+        a = pd.read_parquet(tmp_path / f"error_{mode}" / "SIM0001_r.parquet")
+        b = pd.read_parquet(tmp_path / f"table_{mode}" / "SIM0001_r.parquet")
+        np.testing.assert_allclose(b["FLUXCAL"], a["FLUXCAL"], rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(b["FLUXCALERR"], a["FLUXCALERR"], rtol=1e-9, atol=1e-9)
+    marker = json.loads((tmp_path / "table_band" / "SIM0001_r.json").read_text())
+    assert marker["input_source"] == "test" and "validation_error_east_px" not in marker
+    np.testing.assert_allclose([marker["input_east_arcsec"], marker["input_north_arcsec"]],
+                               [east * PIXEL_SCALE, north * PIXEL_SCALE], atol=1e-6)
+    np.testing.assert_allclose([marker["pos_east_arcsec"], marker["pos_north_arcsec"]],
+                               [-east * PIXEL_SCALE, -north * PIXEL_SCALE], atol=0.03 * PIXEL_SCALE)
+    # The table is part of the configuration of a directory, and is absent from it when no table is given.
+    config = json.loads((tmp_path / "table_band" / fb.CONFIG_FILE).read_text())["photometry.campari"]
+    assert config["positions"] == fb.read_positions(table)[1]
+    assert "positions" not in json.loads((tmp_path / "error_band" / fb.CONFIG_FILE).read_text())["photometry.campari"]
+    with pytest.raises(ValueError, match="Use another"):
+        fb.fit_batch(**run, out_dir=tmp_path / "table_band", fit_position="band")
+
+    # Too far from the position the stamps were cut around: the fit fails with a message, it does not move there.
+    far = table.assign(dec=table["dec"] + 6 * scale)
+    result = fb.fit_batch(**run, out_dir=tmp_path / "far", positions=far).iloc[0]
+    assert result["status"] == "failed" and "px from the bundle" in result["message"]
+    with pytest.raises(ValueError, match="repeated"):
+        fb.read_positions(pd.concat([table, table]))
+    with pytest.raises(ValueError, match="lacks"):
+        fb.read_positions(table.drop(columns="dec"))

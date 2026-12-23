@@ -194,6 +194,36 @@ def _claim_directory(out_dir, settings, digest):
         tmp.unlink()
 
 
+# An input position this far from the bundle's own is refused: the stamps were cut around the latter.
+MAX_INPUT_SHIFT_PX = 4.0
+
+
+def read_positions(table):
+    """Input positions that replace those of the bundles: ({name: (ra, dec, source)}, digest of the table).
+
+    table : csv or parquet path, or DataFrame, with columns name, ra, dec (degrees) and optionally source
+    """
+    if isinstance(table, pd.DataFrame):
+        frame = table
+    elif str(table).endswith(".parquet"):
+        frame = pd.read_parquet(table)
+    else:
+        frame = pd.read_csv(table, dtype={"name": str})
+    missing = {"name", "ra", "dec"} - set(frame.columns)
+    if missing:
+        raise ValueError(f"The positions table lacks the columns {sorted(missing)}")
+    names = frame["name"].astype(str)
+    if names.duplicated().any():
+        raise ValueError("The positions table has repeated names")
+    ra, dec = frame["ra"].to_numpy(float), frame["dec"].to_numpy(float)
+    if not (np.isfinite(ra).all() and np.isfinite(dec).all()):
+        raise ValueError("The positions table has positions that are not finite")
+    source = frame["source"].astype(str) if "source" in frame else ["table"] * len(frame)
+    rows = sorted(zip(names, ra.tolist(), dec.tolist(), source))
+    digest = hashlib.sha256(json.dumps(rows).encode()).hexdigest()[:16]
+    return {name: (a, d, origin) for name, a, d, origin in rows}, digest
+
+
 def validation_offset(name, sigma_px, seed):
     """(east, north) error in pixels given to a target's input position: Gaussian per axis, fixed by name and seed."""
     digest = hashlib.sha256(f"position:{seed}:{name}".encode()).digest()
@@ -324,11 +354,22 @@ def _fit_group(stampset, name, bands, window, out_dir, job, read_seconds=0.0):
     timer = StageTimer(read=read_seconds)
     markers, parts = {}, []
     ra, dec, validation = float(stampset.attrs["ra"]), float(stampset.attrs["dec"]), {}
+    scale = job["pixel_scale"] / 3600
+    given = job["positions"].get(name)
+    if given is not None:
+        # The input position of the table, in place of the one the stamps were cut around.
+        east = ((given[0] - ra + 180.0) % 360.0 - 180.0) * np.cos(np.radians(dec)) / scale
+        north = (given[1] - dec) / scale
+        if np.hypot(east, north) > MAX_INPUT_SHIFT_PX:
+            raise ValueError(f"the input position is {np.hypot(east, north):.1f} px from the bundle's, more than "
+                             f"{MAX_INPUT_SHIFT_PX} px")
+        ra, dec = given[0], given[1]
+        validation = {"input_source": given[2], "input_east_arcsec": east * job["pixel_scale"],
+                      "input_north_arcsec": north * job["pixel_scale"]}
     if job["position_error_px"]:
         east, north = validation_offset(name, job["position_error_px"], job["position_error_seed"])
-        scale = job["pixel_scale"] / 3600
         ra, dec = ra + east * scale / np.cos(np.radians(dec)), dec + north * scale
-        validation = {"validation_error_east_px": east, "validation_error_north_px": north}
+        validation |= {"validation_error_east_px": east, "validation_error_north_px": north}
     for band in bands:
         # Remove the old marker first, so that a crash cannot leave it describing new files.
         _outputs(out_dir, name, band)[2].unlink(missing_ok=True)
@@ -503,7 +544,7 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
               overwrite=False, min_epochs=10, min_anchor_epochs=5, min_star_epochs=1, write_summary=True,
               progress=None, fake_truth=None, fit_position="none", reject=None, error_model=None,
               validate_position_error_px=0.0, validate_position_seed=0, dcr="none", dcr_colours=None,
-              validate_dcr_px=0.0):
+              validate_dcr_px=0.0, positions=None):
     """Fit all bands of many targets. See the module docstring for the files written.
 
     Parameters
@@ -535,6 +576,10 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
     dcr_colours : table with columns name and gi (g-i, DES system). For "fit" it is optional and sets the prior.
     validate_dcr_px : FOR VALIDATION ONLY. Displaces the model's source so that one without refraction looks as if it
         had this amplitude in g, in pixels per tan(z), and one in proportion in the other bands.
+    positions : table of input positions (see read_positions) used in place of the bundles' own for the targets it
+        lists, e.g. positions measured by the difference-imaging pipeline where the catalogue's are poor. The
+        position fit starts from them, and they are kept where it is not adopted. Markers record input_source and
+        the offset from the bundle's position (input_east_arcsec, input_north_arcsec).
 
     Returns
     -------
@@ -572,6 +617,9 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
     colours, colours_digest = read_colours(dcr_colours) if dcr != "none" and dcr_colours is not None else ({}, None)
     if dcr != "none" or validate_dcr_px:  # not recorded when off, so that directories of earlier code stay valid
         validation |= {"dcr": dcr, "dcr_colours": colours_digest, "validate_dcr_px": float(validate_dcr_px)}
+    starts, starts_digest = read_positions(positions) if positions is not None else ({}, None)
+    if positions is not None:  # not recorded when absent, so that directories of earlier code stay valid
+        validation |= {"positions": starts_digest}
     settings, digest = effective_config(config, overrides, fit_position, validation)
     _claim_directory(out_dir, settings, digest)
     job = {"bundles": str(bundles), "out_dir": str(out_dir), "bands": list(bands), "config": config,
@@ -579,7 +627,7 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
            "overwrite": overwrite, "min_epochs": min_epochs, "min_anchor_epochs": min_anchor_epochs,
            "min_star_epochs": min_star_epochs, "fit_position": fit_position,
            "position_error_px": float(validate_position_error_px), "position_error_seed": int(validate_position_seed),
-           "pixel_scale": float(settings["pixel_scale"]),
+           "pixel_scale": float(settings["pixel_scale"]), "positions": starts,
            "dcr": dcr, "dcr_colours": colours, "dcr_validation_px": float(validate_dcr_px),
            "position_bands": "".join(sorted(bands)) if fit_position == "joint" else "",
            "truth": fake_truth if fake_truth is None or isinstance(fake_truth, FakeTruth) else FakeTruth(fake_truth)}
@@ -647,6 +695,9 @@ def main(argv=None):
                         help="reject bad pixels and epochs from the residuals of the fit; default as in the config")
     parser.add_argument("--error-model", action=argparse.BooleanOptionalAction, default=None,
                         help="add the host and scene errors of campari.decam.errors; default as in the config")
+    parser.add_argument("--positions", metavar="TABLE",
+                        help="input positions (name, ra, dec in degrees, optionally source; csv or parquet) used in "
+                             "place of the bundles' own for the targets listed")
     parser.add_argument("--validate-position-error", type=float, default=0.0, metavar="SIGMA_PX",
                         help="VALIDATION ONLY: add a random error of this size per axis to every input position")
     parser.add_argument("--validate-position-seed", type=int, default=0)
@@ -676,7 +727,7 @@ def main(argv=None):
                         error_model=args.error_model,
                         validate_position_error_px=args.validate_position_error,
                         validate_position_seed=args.validate_position_seed, dcr=args.dcr,
-                        dcr_colours=args.dcr_colours, validate_dcr_px=args.validate_dcr,
+                        dcr_colours=args.dcr_colours, validate_dcr_px=args.validate_dcr, positions=args.positions,
                         progress=lambda line: print(line, flush=True))
     if len(results) == 0:
         print("nothing to fit")
