@@ -8,6 +8,13 @@ grep -q -- '"--fake-truth"' "$CAMPARI_SNAPSHOT/campari/decam/fit_batch.py" ||
 for w in "${WINDOW_TABLES[@]}"; do [ -s "$w" ] || { echo "no windows table $w" >&2; exit 2; }; done
 [ -d "$BUNDLES" ] || { echo "no bundles in $BUNDLES: run the merge job first" >&2; exit 2; }
 
+# Time the import of the fit module on this node, so that a start-up stall (job 63766142 lost 50 minutes between
+# launching its fit processes and their first log line) is seen in this log and not as a silent wait.
+t0=$SECONDS
+(cd /tmp && timeout 900 "${PYTHON[@]}" -c 'import campari.decam.fit_batch') ||
+    echo "WARNING: importing campari.decam.fit_batch failed or took more than 900 s" >&2
+echo "import of the fit module: $((SECONDS - t0)) s  $(date -Is)"
+
 mkdir -p "$FITS" "$LOGS"
 logdir=$LOGS/fit_${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID:-$$}}_$FIT_TASK
 mkdir -p "$logdir"

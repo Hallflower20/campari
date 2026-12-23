@@ -12,7 +12,7 @@
 # Memory per process: index of 24e6 stamps 1.7 GB (name 52 B + 16 B each), one chunk of 25 C3 targets
 # x 3400 epochs x 45 kB = 3.8 GB, temporaries and Python 1 GB: about 6.5 GB, budget 8 GB.
 # 48 processes x 8 GB = 384 GB of 512 GB.
-CAMPARI_SNAPSHOT_NAME=campari-6892812d
+CAMPARI_SNAPSHOT_NAME=campari-15d1c1d7
 AREA=pilot
 source /global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/pilot_s1_c3/post_env.sh
 MERGE_PROCS=48
