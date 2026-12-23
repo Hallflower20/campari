@@ -146,13 +146,18 @@ class BlockFit:
     With movable=True the transient's position can be changed, see `evaluate`. The pixels, their weights and the grid
     stay those of the input position, so that solutions at different positions minimise the same function. The grid
     arrays of the detection images are then always kept, whatever the cache size.
+
+    With reweightable=True (which implies movable) the pixel weights can be changed too, see `set_weights`. The grid
+    arrays of all images are then kept, in single precision, whose rounding is far below any other error of the PSF
+    model.
     """
 
     def __init__(self, cutout_image_list, whole_sca_wcs_list, weights, num_detect_images, kwarg_dict, nprocs,
-                 movable=False):
+                 movable=False, reweightable=False):
+        movable = movable or reweightable
         self.images = cutout_image_list
         self.wcs_list = whole_sca_wcs_list
-        self.weights = weights
+        self.weights = self.initial_weights = weights
         self.num_detect_images = num_detect_images
         self.num_dark = len(cutout_image_list) - num_detect_images
         self.nprocs = nprocs
@@ -182,12 +187,15 @@ class BlockFit:
         self.rcond = None if rcond is None else float(rcond)
         regulariser = _scene_regulariser(float(options.get("smoothness") or 0), cutout_image_list[0],
                                          kwarg_dict["ra_grid"], kwarg_dict["dec_grid"])
+        self.regulariser = regulariser
         self.accumulator = SceneAccumulator(self.grid_size, regulariser=regulariser)
         for i, bg_model, transient_model in _iterate_models(range(num_images), cutout_image_list, whole_sca_wcs_list,
                                                             self.kwarg_dict, nprocs):
             A, L, names = self._design(i, bg_model, transient_model)
-            keep = movable and i >= self.num_dark
-            if not keep:
+            if reweightable:
+                A = np.asarray(A, dtype=np.float32)
+            keep = reweightable or (movable and i >= self.num_dark)
+            if not (movable and i >= self.num_dark):
                 self.accumulator.add_image(A, L, self.data[i], weights[i], names)
             # Slices of a prebuilt matrix cost nothing to keep.
             cache_bytes -= A.nbytes if self.prebuilt_psf is None else 0
@@ -196,7 +204,8 @@ class BlockFit:
 
         self.offset = (0.0, 0.0)
         self.solution = None
-        self.movable = movable
+        self.movable, self.reweightable = movable, reweightable
+        self._last_columns = {}
         if movable:
             self._transients = [self._transient_psf(i) for i in range(self.num_dark, num_images)]
 
@@ -235,8 +244,12 @@ class BlockFit:
     def _transient_columns(self, i, offset, step):
         """Unit-flux transient of image i at an offset, and its derivatives with respect to (east, north) per arcsec.
 
-        Central differences over +/- step arcsec on the sky, so the image's WCS takes care of scale and orientation.
+        Central differences over +/- step arcsec on the sky, so the image's WCS takes care of scale and orientation. The
+        last result of each image is kept, since refits with other weights need it again.
         """
+        key = (tuple(offset), step)
+        if i in self._last_columns and self._last_columns[i][0] == key:
+            return self._last_columns[i][1]
         east = offset[0] + step * np.array([0, 1, -1, 0, 0])
         north = offset[1] + step * np.array([0, 0, 0, 1, -1])
         xs, ys = self.wcs_list[i].world_to_pixel(*self.moved_position((east, north)))
@@ -245,7 +258,9 @@ class BlockFit:
             stamps = psf.get_stamps(xs, ys, x0=x0, y0=y0)
         else:
             stamps = np.array([psf.get_stamp(x=x, y=y, x0=x0, y0=y0, flux=1.0).ravel() for x, y in zip(xs, ys)]).T
-        return stamps[:, 0], (stamps[:, [1, 3]] - stamps[:, [2, 4]]) / (2 * step)
+        columns = stamps[:, 0], (stamps[:, [1, 3]] - stamps[:, [2, 4]]) / (2 * step)
+        self._last_columns[i] = (key, columns)
+        return columns
 
     def evaluate(self, offset, step):
         """Fit everything with the transient moved by offset = (east, north) arcsec from the input position.
@@ -261,8 +276,53 @@ class BlockFit:
             A, L, names = self._design(i, self.cache[i][0], transient)
             accumulator.add_image(A, L, self.data[i], self.weights[i], names, shape_derivative=derivative)
         solution = accumulator.solve(rcond=self.rcond)
-        solution.offset, solution.step = tuple(offset), step
+        solution.offset, solution.step, solution.rate = tuple(offset), step, None
         return solution
+
+    def set_weights(self, weights):
+        """Replace the inverse variances of all pixels: a list with one flat array per image.
+
+        Solutions made before this call must not be passed to `adopt` any more.
+        """
+        if not self.reweightable:
+            raise ValueError("This fit was not set up with reweightable=True")
+        self.weights = [np.asarray(w, dtype=float) for w in weights]
+        self.accumulator = SceneAccumulator(self.grid_size, regulariser=self.regulariser)
+        for i in range(self.num_dark):
+            A, L = self.cache[i]
+            self.accumulator.add_image(A, L, self.data[i], self.weights[i], ("sky",) * self.fit_sky)
+
+    def components(self, solution, i):
+        """Models of image i as flat arrays, for a solution from `evaluate`.
+
+        Returns (transient, slope, static, sky): the transient with its fitted flux, the size of the change of transient
+        plus static scene per arcsec of offset, the static scene, and the sky constant. An error of the offset also
+        changes the scene, which then disagrees with the images without the transient, so slope is not 0 for them.
+
+        An image without any weight has no fitted sky and flux. They are then the best ones for the solution's scene and
+        the weights given to the constructor, so that the image can still be compared with the model.
+        """
+        A = self.cache[i][0]
+        static = np.asarray(A @ solution.grid.astype(A.dtype), dtype=float) if self.grid_size \
+            else np.zeros(len(self.data[i]))
+        columns, derivative = [np.ones(len(static))] * self.fit_sky, None
+        if i >= self.num_dark:
+            transient, derivative = self._transient_columns(i, solution.offset, solution.step)
+            columns.insert(0, transient)
+        L = np.array(columns).reshape(-1, len(static)).T
+        theta = solution.theta[i]
+        if solution.npix_per_image[i] == 0 and L.shape[1] > 0:
+            root = np.sqrt(self.initial_weights[i])
+            data = np.where(root > 0, self.data[i], 0.0)
+            theta = np.linalg.lstsq(L * root[:, None], (data - static) * root, rcond=None)[0]
+        sky = theta[-1] if self.fit_sky else 0.0
+        change = np.zeros((len(static), 2)) if derivative is None else theta[0] * derivative
+        if self.grid_size and self.num_detect_images:
+            if solution.rate is None:
+                solution.rate = solution.scene_rate().astype(A.dtype)
+            change = change + A @ solution.rate
+        transient = np.zeros(len(static)) if derivative is None else theta[0] * L[:, 0]
+        return transient, np.hypot(*change.T), static, sky
 
     def adopt(self, solution):
         """Make a solution from `evaluate` the final one."""
@@ -352,13 +412,14 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
                    save_model=False, prebuilt_psf_matrix=None,
                    prebuilt_sn_matrix=None, gaussian_var=None,
                    cutoff=None, error_floor=None, subsize=None,
-                   nprocs=None, skip_common_zpting=False, allowed_pixel_flags=None, prepare_only=False):
+                   nprocs=None, skip_common_zpting=False, allowed_pixel_flags=None, prepare_only=False,
+                   reweightable=False):
     """Fit one object in one band. Returns a campari_lightcurve_model.
 
     With prepare_only=True (block solver only), stop before the solution and return (fit, finish): a movable
     BlockFit, and a function without arguments that returns the campari_lightcurve_model, to be called after
     fit.adopt(...). This is how campari.decam.position fits the transient's position. finish() must run under the same
-    config.
+    config. reweightable=True also lets the pixel weights change (BlockFit.set_weights), for campari.decam.reject.
     """
     psf_matrix = []
     sn_matrix = []
@@ -370,6 +431,8 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
     solver = Config.get().value("photometry.campari.solver", default="dense")
     if solver not in ("dense", "block"):
         raise ValueError(f"photometry.campari.solver must be 'dense' or 'block', not {solver!r}.")
+    if reweightable and not prepare_only:
+        raise ValueError("reweightable needs prepare_only")
     if prepare_only and solver != "block":
         raise ValueError("prepare_only needs photometry.campari.solver: block")
 
@@ -489,7 +552,7 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
         else:
             weights = [np.ones(size**2)] * num_total_images
         fit = BlockFit(cutout_image_list, whole_sca_wcs_list, weights, num_detect_images, kwarg_dict, nprocs,
-                       movable=prepare_only)
+                       movable=prepare_only, reweightable=reweightable)
         num_pre, num_post = _count_transient_free(diaobj, [im.mjd for im in cutout_image_list])
 
         def finish():

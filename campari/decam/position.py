@@ -33,9 +33,9 @@ accounts for it: what the grid can absorb is projected out, so the uncertainty g
 transient constrain the scene less. If the marginal uncertainty exceeds max_sigma_px along any direction, the input
 position is the better guess and is kept.
 
-Epochs. Each exposure's astrometric registration has an error of its own, which the fit takes for an offset of the
-transient. At least min_epochs free-flux epochs are needed to average it down. It is not in the covariance:
-for real bright stars that is 0.1 mas, while fitted positions scatter by 5 mas around Gaia's.
+Epochs. Registration errors of the exposures look like an offset of the transient. They are added to the covariance, see
+registration_covariance. At least min_epochs free-flux epochs are required, so that one badly registered exposure
+does not decide.
 
 Steps. A step is at most max_step_px, about where the PSF stops being linear in the offset, and is halved until the
 objective (chi-square plus prior) does not increase.
@@ -78,7 +78,9 @@ class PositionFit:
     status : "converged", or why the input position was kept: "few_epochs", "low_snr", "poorly_constrained",
         "out_of_bounds" or "not_converged"
     offset : the offset used for the fluxes; (0, 0) unless converged
-    cov : 2 x 2 covariance of the fitted offset in arcsec^2, prior included; None if no fit was attempted
+    cov : 2 x 2 covariance of the fitted offset in arcsec^2, with the prior and the registration errors of the
+        exposures; None if no fit was attempted
+    cov_registration : the part of cov from the registration errors; None if they were not given
     fitted_offset : the offset the fit arrived at, also if it was then rejected; None if no fit was attempted
     total_snr : S, see the module docstring, at the offset used
     n_epochs : free-flux epochs over all bands
@@ -96,6 +98,7 @@ class PositionFit:
     iterations: int
     evaluations: int
     chi2_drop: float
+    cov_registration: np.ndarray | None = None
 
     @property
     def moved(self):
@@ -109,11 +112,13 @@ def total_snr(solutions):
     return float(np.sqrt(max(np.sum(z ** 2) - count, 0.0)))
 
 
-def fit_position(problems, pixel_scale, settings=PositionSettings()):
+def fit_position(problems, pixel_scale, settings=PositionSettings(), registration=None):
     """Fit one offset common to several bands, and leave each band's fit at the position to be used.
 
     problems : list of campari.run_one_object.BlockFit made with movable=True, one per band
     pixel_scale : arcsec per pixel
+    registration : per band, the registration error per axis in arcsec of each free-flux epoch, in the order of the
+        band's fluxes; None to leave it out of the covariance
 
     Returns a PositionFit. Every problem has adopted its solution at the returned offset.
     """
@@ -138,9 +143,14 @@ def fit_position(problems, pixel_scale, settings=PositionSettings()):
         for problem, solution in zip(problems, used):
             problem.adopt(solution)
         fitted = None if q is None else tuple(float(v) for v in q)
+        extra = None
+        if cov is not None and registration is not None:
+            extra = registration_covariance(solutions, registration)
+            cov = cov + extra
         return PositionFit(status=status, offset=fitted if status == "converged" else (0.0, 0.0), cov=cov,
                            fitted_offset=fitted, total_snr=total_snr(used), n_epochs=n_epochs, iterations=iterations,
-                           evaluations=evaluations, chi2_drop=0.0 if chi2 is None else float(chi2_start - chi2))
+                           evaluations=evaluations, chi2_drop=0.0 if chi2 is None else float(chi2_start - chi2),
+                           cov_registration=extra)
 
     if n_epochs < settings.min_epochs:
         return result("few_epochs")
@@ -188,6 +198,31 @@ def fit_position(problems, pixel_scale, settings=PositionSettings()):
 def _sum_terms(solutions):
     terms = [s.shape_terms()[:2] for s in solutions]
     return sum(t[0] for t in terms), sum(t[1] for t in terms)
+
+
+def registration_covariance(solutions, scatter):
+    """2 x 2 covariance (arcsec^2) of the fitted offset due to registration errors of the exposures.
+
+    solutions : one per band
+    scatter : one array per band with the registration error of each free-flux epoch, per axis, in arcsec
+
+    The errors are taken as common to all epochs, so they do not average down. In a field that is observed with small
+    dithers a target always falls on the same part of the same CCD, and the residual distortion there repeats. This is
+    what 71 calibration stars of DES field S1 show: fitted positions scatter around Gaia's by 4.9 mas per axis
+    with 60 to 200 epochs, and by 4.8 mas with more than 400. (Independent errors would give 0.9 and 0.3 mas.) The
+    error quoted this way is 3.2 mas for them, so about a third of the scatter has other causes.
+
+    An epoch whose registration is off by e pulls the offset by G^-1 G_i e, where G_i is that epoch's share of the
+    information and G their sum. With e = r_i u, and u the same for all epochs with unit variance per axis, the
+    covariance is W W^T with W = G^-1 sum_i r_i G_i: the square of the information-weighted mean of r_i.
+    """
+    total, pulled = np.zeros((2, 2)), np.zeros((2, 2))
+    for solution, errors in zip(solutions, scatter):
+        for information, error in zip(solution.shape_information(), errors):
+            total += information
+            pulled += error * information
+    weighted = np.linalg.solve(total, pulled)
+    return weighted @ weighted.T
 
 
 def flux_covariance_from_position(solution, cov):

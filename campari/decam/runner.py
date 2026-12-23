@@ -17,6 +17,11 @@ FLUXCALERR    quadrature sum of FIT, SRC, HOST and POS
 FLUX_FLAG is the block solver's flag for fluxes the data do not determine (0 is good, see campari.solver), and -1
 with the dense solver, which does not check. A flagged flux can have an infinite error.
 
+With rejection on (photometry.campari.decam.reject, see campari.decam.reject) there are three more columns: USED,
+False for epochs rejected as a whole; REJECT, the bits saying why; and N_BAD, the rejected pixels of a used epoch.
+Rejected epochs keep the flux, FLUXERR_FIT, CHI2 and NPIX of the last fit they took part in, for inspection only: their
+FLUXCALERR is NaN. Always select on USED.
+
 Both photon-noise terms are the noise that a PSF fit with uniform weights picks up from a per-pixel variance v:
 sum(PSF^2 v) / sum(PSF^2)^2. For the host this is exactly the Brout et al. expression. For the source it is
 flux * sum(PSF^3) / sum(PSF^2)^2, about 4/3 of the bare photon count for a Gaussian PSF; the paper does not
@@ -44,6 +49,7 @@ from snappl.config import Config
 from snappl.logger import SNLogger
 
 from campari.decam import position as positions
+from campari.decam import reject as rejects
 from campari.decam.bundle import read_stampset
 from campari.decam.image import DEFAULT_IGNORED_DQ_CODES, DECamStampImage
 from campari.decam.psf import PSFExGridPSF, PSFHandle
@@ -51,6 +57,7 @@ from campari.decam.windows import in_intervals
 
 DEFAULT_CONFIG = pathlib.Path(__file__).parent / "decam_config.yaml"
 FLUXCAL_ZP = 27.5
+COMMON_ZP = 31.4  # campari.data_construction.construct_images scales all images to this
 
 
 @dataclass
@@ -65,6 +72,8 @@ class BundleFit:
     position : campari.decam.position.PositionFit, or None if the position was not to be fitted
     flux_cov_position : the part of flux_cov that comes from the uncertainty of the fitted position, or None. It is
         included in flux_cov. flux_cov - flux_cov_position is the covariance at a fixed position.
+    rejection : campari.decam.reject.Rejection, or None if rejection was off. Fluxes of rejected epochs have infinite
+        variance and no covariance with others in flux_cov.
     """
 
     table: pd.DataFrame
@@ -73,6 +82,7 @@ class BundleFit:
     model: object = field(repr=False, default=None)
     position: positions.PositionFit | None = None
     flux_cov_position: np.ndarray | None = None
+    rejection: rejects.Rejection | None = None
 
 
 @contextlib.contextmanager
@@ -212,26 +222,80 @@ def fit_bands(stampset, bands, mjd_start=None, mjd_end=None, ra=None, dec=None, 
     fits = {}
     with campari_config(config, overrides) as cfg:
         opt = cfg.value("photometry.campari")
+        rejecting = rejects.RejectSettings.from_config((opt.get("decam") or {}).get("reject"))
         prepared = {}
         for band in bands:
             try:
                 sub, dropped, arguments = _fit_arguments(stampset, band, intervals, ra, dec, opt, object_type, nprocs)
                 run = _load_run_one_object()
-                if fit_position:
-                    prepared[band] = (sub, dropped, *run(**arguments, prepare_only=True))
+                if fit_position or rejecting.enabled:
+                    prepared[band] = (sub, dropped, *run(**arguments, prepare_only=True,
+                                                         reweightable=rejecting.enabled))
                 else:
                     fits[band] = _bundle_fit(sub, dropped, run(**arguments), opt)
             except Exception as e:
                 fits[band] = e
         if prepared:
-            settings = positions.PositionSettings.from_config((opt.get("decam") or {}).get("position"))
-            position = positions.fit_position([p[2] for p in prepared.values()], float(opt["pixel_scale"]), settings)
-            for band, (sub, dropped, problem, finish) in prepared.items():
+            position, rejections = _settle([p[2] for p in prepared.values()], [p[0] for p in prepared.values()], opt,
+                                           fit_position, rejecting)
+            for (band, (sub, dropped, problem, finish)), rejection in zip(prepared.items(), rejections):
                 extra = None
-                if position.moved:
+                if position is not None and position.moved:
                     extra = positions.flux_covariance_from_position(problem.solution, position.cov)
-                fits[band] = _bundle_fit(sub, dropped, finish(), opt, position, extra)
+                fits[band] = _bundle_fit(sub, dropped, finish(), opt, position, extra, rejection,
+                                         problem.initial_weights)
     return {band: fits[band] for band in bands}
+
+
+def _settle(problems, epochs, opt, fit_position, rejecting):
+    """Position and rejections of the bands of one target. Leaves every problem with its final solution.
+
+    With both on, they alternate: a wrong position leaves residuals that look like artefacts, and artefacts pull the
+    position. The position comes first, because the prior and its step limit keep it from going far.
+
+    Returns (PositionFit or None, one Rejection or None per band).
+    """
+    pixel_scale = float(opt["pixel_scale"])
+    settings = positions.PositionSettings.from_config((opt.get("decam") or {}).get("position"))
+    rows = [_image_epochs(problem, sub) for problem, sub in zip(problems, epochs)]
+    # Registration error per axis. astrms is the two-dimensional rms, in pixels, of the residual shifts in the cells of
+    # a CCD, corrected for the noise of the star positions.
+    registration = [np.nan_to_num(e["astrms"].astype(float)[p.num_dark:]) * pixel_scale / np.sqrt(2)
+                    for p, e in zip(problems, rows)]
+
+    def locate():
+        return positions.fit_position(problems, pixel_scale, settings, registration) if fit_position else None
+
+    if not rejecting.enabled:
+        return locate(), [None] * len(problems)
+
+    position = locate()
+    rejectors = []
+    for problem, e in zip(problems, rows):
+        common = np.array([im.get_zeropoint() for im in problem.images])
+        photon_scale = 10 ** (0.4 * (COMMON_ZP - common)) / e["gain"].astype(float)
+        moved = position is not None and position.moved
+        rejectors.append(rejects.Rejector(problem, photon_scale, e["fwhm_px"].astype(float), pixel_scale, rejecting,
+                                          0.0 if moved else rejecting.position_error_px))
+    for _ in range(3):
+        offset = position.offset if position is not None else (0.0, 0.0)
+        changed = [r.run(offset) for r in rejectors]
+        if not fit_position or not any(changed):
+            break
+        position = locate()
+    results = [r.result() for r in rejectors]
+    if fit_position:
+        position = locate()  # with the final weights
+    else:
+        for problem in problems:
+            problem.adopt(problem.evaluate((0.0, 0.0), positions.FINITE_DIFFERENCE_PX * pixel_scale))
+    return position, results
+
+
+def _image_epochs(problem, sub):
+    """Rows of the epoch table for the images of a BlockFit, in its order."""
+    index = {(str(e["expnum"]), int(e["ccdnum"])): k for k, e in enumerate(sub.epochs)}
+    return sub.epochs[[index[im.observation_id, im.sca] for im in problem.images]]
 
 
 def _fit_arguments(stampset, band, intervals, ra, dec, opt, object_type, nprocs):
@@ -278,18 +342,18 @@ def _fit_arguments(stampset, band, intervals, ra, dec, opt, object_type, nprocs)
     return sub, dropped, arguments
 
 
-def _bundle_fit(sub, dropped, model, opt, position=None, position_cov=None):
+def _bundle_fit(sub, dropped, model, opt, position=None, position_cov=None, rejection=None, initial_weights=None):
     """BundleFit from campari's model. position_cov is what the fitted position adds to the covariance of its fluxes."""
     if position is not None and position_cov is None:
         position_cov = np.zeros((0 if model.flux is None else len(model.flux),) * 2)
     table, cov, extra = _build_table(sub, model, int(opt["cutout_size"]),
                                      background_fitted=opt["subtract_background_method"] == "fit",
-                                     position_cov=position_cov)
+                                     position_cov=position_cov, rejection=rejection, initial_weights=initial_weights)
     return BundleFit(table=table, flux_cov=cov, dropped=dropped, model=model, position=position,
-                     flux_cov_position=extra)
+                     flux_cov_position=extra, rejection=rejection)
 
 
-def _build_table(sub, model, size, background_fitted, position_cov=None):
+def _build_table(sub, model, size, background_fitted, position_cov=None, rejection=None, initial_weights=None):
     """(per-epoch table, SN-flux covariance, its part from the position fit), all on the FLUXCAL scale.
 
     position_cov : covariance added by the uncertainty of the fitted position, in the model's units; None if the
@@ -318,6 +382,9 @@ def _build_table(sub, model, size, background_fitted, position_cov=None):
         e = epochs[(im.observation_id, im.sca)]
         adu_to_common = 10 ** (0.4 * (model.common_zpt - float(e["zp"])))
         good = used[i]
+        last = None if rejection is None else rejection.last.get(i)
+        if last is not None:  # rejected: all weights are 0 now, so go back to the pixels of its last fit
+            good = initial_weights[i].reshape(size, size) > 0
         row = {
             "SNID": model.diaobj.name, "RA": model.diaobj.ra, "DEC": model.diaobj.dec, "MJD": float(e["mjd"]),
             "NIGHT": int(e["night"]), "EXPNUM": int(e["expnum"]), "CCDNUM": int(e["ccdnum"]),
@@ -327,6 +394,10 @@ def _build_table(sub, model, size, background_fitted, position_cov=None):
             "SKY_FIT": sky[i] / adu_to_common,  # native ADU per pixel, on top of the sky removed at staging
             "CHI2": float(np.sum(((images[i] - models[i]) / im.noise)[good] ** 2)), "NPIX": int(good.sum()),
         }
+        if rejection is not None:
+            row |= {"USED": last is None, "REJECT": int(rejection.flags[i]), "N_BAD": int(rejection.n_bad[i])}
+        if last is not None:
+            row |= {"CHI2": last["chi2"], "NPIX": last["npix"]}
         # Unit-flux PSF of the target, on the pixels used in the fit.
         xt, yt = im.get_wcs().world_to_pixel(model.diaobj.ra, model.diaobj.dec)
         psf = PSFExGridPSF(stamp_size=size, image=im, _called_from_get_psf_object=True)
@@ -338,13 +409,14 @@ def _build_table(sub, model, size, background_fitted, position_cov=None):
         row["FLUX_FLAG"] = 0
         if row["IN_WINDOW"]:
             j = i - (n_total - n_det)
-            flux, fit_err = model.flux[j] * to_fluxcal, model.sigma_flux[j] * to_fluxcal
+            flux, fit_err = (model.flux[j], model.sigma_flux[j]) if last is None else (last["flux"], last["sigma"])
+            flux, fit_err = flux * to_fluxcal, fit_err * to_fluxcal
             row["FLUX_FLAG"] = -1 if flags is None else int(flags[j])
             if psf2 > 0:
                 # Propagate the photon noise in electrons, then convert to FLUXCAL.
                 to_electrons = float(e["gain"]) / adu_to_common
                 host = (static[i] - sky[i])[good] * to_electrons
-                src_var = max(model.flux[j] * to_electrons, 0.0) * np.sum(psf ** 3) / psf2 ** 2
+                src_var = max(flux / to_fluxcal * to_electrons, 0.0) * np.sum(psf ** 3) / psf2 ** 2
                 host_var = max(np.sum(host * psf ** 2), 0.0) / psf2 ** 2
                 src_err = np.sqrt(src_var) / to_electrons * to_fluxcal
                 host_err = np.sqrt(host_var) / to_electrons * to_fluxcal
@@ -352,6 +424,8 @@ def _build_table(sub, model, size, background_fitted, position_cov=None):
         if position_cov is not None:
             pos_err = np.sqrt(position_cov[j, j]) * to_fluxcal if row["IN_WINDOW"] else np.nan
             row["FLUXERR_POS"] = pos_err
+        if last is not None:
+            src_err = np.nan
         total = np.sqrt(fit_err ** 2 + src_err ** 2 + host_err ** 2 + pos_err ** 2)
         row.update({
             "FLUXCAL": flux, "FLUXCALERR": total, "FLUX_OURS_BASESUB": flux, "FLUXERR_OURS_BASESUB": total,

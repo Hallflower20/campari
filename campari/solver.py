@@ -456,6 +456,21 @@ class SceneSolution:
         rate = np.array([self._first_P[i] @ SB - value[i] * b.tK for i, b in zip(images, blocks)])
         return (fisher + fisher.T) / 2, gradient, rate
 
+    def scene_rate(self):
+        """(G, m) array: change of the grid amplitudes per unit of the shape parameters, with everything refitted."""
+        if not self._shapes:
+            raise ValueError("No image was added with a shape_derivative.")
+        B = sum(self.theta[i][0] * shape.AtK for i, shape in self._shapes.items())
+        return -self._grid_cov_factor @ (self._grid_cov_factor.T @ B)
+
+    def shape_information(self):
+        """(n, m, m) array: each image's own contribution theta[0]^2 K^T M K to the fisher matrix of shape_terms.
+
+        Their sum exceeds that matrix by what the static scene absorbs.
+        """
+        images = sorted(self._shapes)
+        return np.array([self.theta[i][0]**2 * self._shapes[i].KtK for i in images])
+
     def grid_covariance(self):
         """Covariance of the grid amplitudes within the retained directions (dropped ones count as fixed)."""
         return self._grid_cov_factor @ self._grid_cov_factor.T

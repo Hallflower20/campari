@@ -5,6 +5,7 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
+from astropy.io import fits
 
 from campari.decam import fit_batch as fb
 from campari.decam import runner
@@ -186,8 +187,12 @@ def test_joint_bands():
     # The information adds, apart from the prior that every single-band fit also contains. (Nearly: the correction for
     # noisy fluxes is made for the bands together.)
     prior = np.eye(2) / PIXEL_SCALE ** 2
-    information = sum(np.linalg.inv(fit.position.cov) - prior for fit in single) + prior
-    np.testing.assert_allclose(np.linalg.inv(position.cov), information, rtol=0.03, atol=0.03 * information[0, 0])
+
+    def information_of(position):
+        return np.linalg.inv(position.cov - position.cov_registration)
+
+    information = sum(information_of(fit.position) - prior for fit in single) + prior
+    np.testing.assert_allclose(information_of(position), information, rtol=0.03, atol=0.03 * information[0, 0])
     assert position.total_snr == pytest.approx(np.sqrt(sum(f.position.total_snr ** 2 for f in single)), rel=0.02)
 
     # A band that cannot be fitted does not stop the others.
@@ -251,6 +256,28 @@ def test_uncertainty_grows_when_the_scene_is_poorly_known():
     print(f"\nposition uncertainty: {few:.3f} px with 1 dark epoch, {many:.3f} px with 40")
     assert few > 2 * many
     assert sum(chi2) < 39.3  # 0.1% tail for 16 degrees of freedom
+
+
+def test_registration_errors_set_the_floor_of_the_uncertainty():
+    """A registration error that all epochs share moves the fitted position by just that, and the covariance says so."""
+    rng = np.random.default_rng(1)
+    for seed in range(4):
+        stampset, _ = simulate(seed=80 + seed, light=lambda mjd: 20000.0 * (mjd > 100))
+        shift = rng.normal(0, 0.1, 2)
+        for k in range(len(stampset)):
+            header = fits.Header.fromstring(stampset.wcs[k], sep="\n")
+            header["CRPIX1"] += shift[0]
+            header["CRPIX2"] += shift[1]
+            stampset.wcs[k] = header.tostring(sep="\n")
+        stampset.epochs["astrms"] = 0.05 * np.sqrt(2)  # two-dimensional rms
+        position = fit_stampset(stampset, "r", *WINDOW, overrides=SMALL, fit_position=True).position
+        # The epochs are rotated by up to 40 degrees, so the common pixel shift is a slightly smaller shift on the sky.
+        moved = np.hypot(*position.offset) / PIXEL_SCALE
+        assert 0.75 * np.hypot(*shift) < moved < 1.05 * np.hypot(*shift)
+        np.testing.assert_allclose(position.cov_registration, np.eye(2) * (0.05 * PIXEL_SCALE) ** 2, rtol=1e-6,
+                                   atol=1e-9)
+        statistical = np.trace(position.cov - position.cov_registration)
+        assert statistical < 0.01 * np.trace(position.cov)
 
 
 def test_settings():

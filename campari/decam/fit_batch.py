@@ -2,7 +2,7 @@
 
     python -m campari.decam.fit_batch --bundles <dir> --windows <table> [<table> ...] --out-dir <dir>
         [--fit-position none|band|joint] [--fake-truth <shards>/fakes] [--names-file f] [--bands griz]
-        [--config yaml] [--workers N] [--overwrite]
+        [--config yaml] [--workers N] [--overwrite] [--reject] [--validate-position-error SIGMA_PX]
 
 Windows of real targets come from campari.decam.windows, those of injected fakes from the fake plan. A name may be in
 one table only.
@@ -15,6 +15,13 @@ One fit per (target, band), written to the output directory as
 
 With --fit-position the marker also has the position (pos_ra, pos_dec, the one used), its offset from the input, the
 covariance of the fit in arcsec^2, and pos_status: "converged", or the reason why the input position was kept.
+
+With --reject, bad pixels and epochs are rejected from the residuals of the fit, see campari.decam.reject. The tables
+then have a column USED, and markers have reject_status, the numbers rejected and the iterations.
+
+--validate-position-error moves the input position of every target by a random amount, to test what a wrong position
+does to the fluxes. It is for validation on stars and fakes only. The error is recorded in every marker and in
+fit_config.json.
 
 Status is "done", "failed" (with the exception) or "skipped" (too few epochs). A rerun redoes a fit unless its
 marker says "done" for the same window and staging recipe. fit_config.json holds the config of the directory, and a
@@ -124,11 +131,11 @@ class FakeTruth:
         return np.array([(int(e), int(c)) not in bad for e, c in zip(epochs["expnum"], epochs["ccdnum"])], dtype=bool)
 
 
-def effective_config(config=None, overrides=None, fit_position="none"):
+def effective_config(config=None, overrides=None, fit_position="none", validation=None):
     """(settings that affect the fit, their digest). Plotting and file-system settings are left out."""
     with campari_config(config, overrides) as cfg:
         settings = cfg.value("photometry.campari")
-    settings["fit_position"] = fit_position
+    settings |= {"fit_position": fit_position, **(validation or {})}
     text = json.dumps(settings, sort_keys=True)
     return settings, hashlib.sha256(text.encode()).hexdigest()[:16]
 
@@ -159,6 +166,13 @@ def _claim_directory(out_dir, settings, digest):
                              "Use another output directory.") from None
     finally:
         tmp.unlink()
+
+
+def validation_offset(name, sigma_px, seed):
+    """(east, north) error in pixels given to a target's input position: Gaussian per axis, fixed by name and seed."""
+    digest = hashlib.sha256(f"position:{seed}:{name}".encode()).digest()
+    rng = np.random.default_rng(int.from_bytes(digest[:8], "big"))
+    return tuple(float(v) for v in rng.normal(0.0, sigma_px, 2))
 
 
 def _uses_truth(window, job):
@@ -223,10 +237,27 @@ def _position_summary(fit):
     return summary
 
 
+def _rejection_summary(rejection, table):
+    """Marker entries that say what was rejected."""
+    if rejection is None:
+        return {}
+    gone, free = ~table["USED"], table["IN_WINDOW"]
+    return {"reject_status": rejection.status, "n_rejected_window": int(np.sum(gone & free)),
+            "n_rejected_anchor": int(np.sum(gone & ~free)), "n_bad_pixels": int(table["N_BAD"].sum()),
+            "n_epochs_bad_pixels": int(np.sum(table["N_BAD"] > 0)), "reject_robust_fits": rejection.iterations[0],
+            "reject_plain_fits": rejection.iterations[1]}
+
+
 def _fit_group(stampset, name, bands, window, out_dir, job):
     """Fit bands that share a position (or a single band) and write their files. Returns their markers."""
     start = time.perf_counter()
     markers, parts = {}, []
+    ra, dec, validation = float(stampset.attrs["ra"]), float(stampset.attrs["dec"]), {}
+    if job["position_error_px"]:
+        east, north = validation_offset(name, job["position_error_px"], job["position_error_seed"])
+        scale = job["pixel_scale"] / 3600
+        ra, dec = ra + east * scale / np.cos(np.radians(dec)), dec + north * scale
+        validation = {"validation_error_east_px": east, "validation_error_north_px": north}
     for band in bands:
         # Remove the old marker first, so that a crash cannot leave it describing new files.
         _outputs(out_dir, name, band)[2].unlink(missing_ok=True)
@@ -240,7 +271,7 @@ def _fit_group(stampset, name, bands, window, out_dir, job):
         is_star = window["kind"] == "star"
         if is_star:
             overrides["photometry.campari.grid_options.type"] = "none"
-        fits = fit_bands(StampSet.concatenate(parts, attrs=stampset.attrs), ready,
+        fits = fit_bands(StampSet.concatenate(parts, attrs=stampset.attrs), ready, ra=ra, dec=dec,
                          intervals=parse_intervals(window["intervals"]), config=job["config"], overrides=overrides,
                          object_type="star" if is_star else "SN", fit_position=job["fit_position"] != "none")
 
@@ -264,10 +295,12 @@ def _fit_group(stampset, name, bands, window, out_dir, job):
             # Fitted parameters: the well-determined scene directions, and a sky and a flux per image.
             diagnostics = fit.model.solver_diagnostics or {}
             n_scene = diagnostics.get("rank", len(fit.model.ra_grid))
-            dof = int(fit.table["NPIX"].sum()) - n_scene - len(fit.table) - marker["n_window"]
+            rejection = _rejection_summary(fit.rejection, fit.table)
+            used = fit.table[fit.table["USED"]] if rejection else fit.table
+            dof = int(used["NPIX"].sum()) - n_scene - len(used) - int(used["IN_WINDOW"].sum())
             marker |= {"status": "done", "n_flagged": int(np.sum(fit.table["FLUX_FLAG"] > 0)),
-                       "chi2_dof": float(fit.table["CHI2"].sum() / dof) if dof > 0 else None,
-                       **_position_summary(fit)}
+                       "chi2_dof": float(used["CHI2"].sum() / dof) if dof > 0 else None,
+                       **_position_summary(fit), **validation, **rejection}
         # Bands fitted together share the time equally.
         marker["seconds"] = round((time.perf_counter() - start) / max(len(ready), 1), 3)
         _write_json(marker_path, marker)
@@ -369,7 +402,8 @@ def _run_pool(tasks, job, workers):
 
 def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, overrides=None, workers=1,
               overwrite=False, min_epochs=10, min_anchor_epochs=5, min_star_epochs=1, write_summary=True,
-              progress=None, fake_truth=None, fit_position="none"):
+              progress=None, fake_truth=None, fit_position="none", reject=None,
+              validate_position_error_px=0.0, validate_position_seed=0):
     """Fit all bands of many targets. See the module docstring for the files written.
 
     Parameters
@@ -391,6 +425,9 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
         fitted, or if staging already gave the epochs without flux a nonzero status.
     fit_position : "none" to fit fluxes at the bundle's position, "band" to fit a position in each band, "joint" to fit
         one position to all bands of a target; see campari.decam.position
+    reject : True or False to switch the rejection of bad pixels and epochs on or off; None to leave it to the config
+    validate_position_error_px : FOR VALIDATION ONLY. Gaussian error per axis, in pixels, added to the input position of
+        every target. Depends only on the target's name and validate_position_seed.
 
     Returns
     -------
@@ -408,12 +445,21 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
 
     if fit_position not in POSITION_MODES:
         raise ValueError(f"fit_position must be one of {POSITION_MODES}, not {fit_position!r}")
-    settings, digest = effective_config(config, overrides, fit_position)
+    overrides = dict(overrides or {})
+    if reject is not None:
+        overrides["photometry.campari.decam.reject.enabled"] = bool(reject)
+    if not (np.isfinite(validate_position_error_px) and validate_position_error_px >= 0):
+        raise ValueError("validate_position_error_px must be 0 or positive")
+    validation = {"validate_position_error_px": float(validate_position_error_px),
+                  "validate_position_seed": int(validate_position_seed)} if validate_position_error_px else {}
+    settings, digest = effective_config(config, overrides, fit_position, validation)
     _claim_directory(out_dir, settings, digest)
     job = {"bundles": str(bundles), "out_dir": str(out_dir), "bands": list(bands), "config": config,
-           "overrides": dict(overrides or {}), "digest": digest, "code_version": code_version(),
+           "overrides": overrides, "digest": digest, "code_version": code_version(),
            "overwrite": overwrite, "min_epochs": min_epochs, "min_anchor_epochs": min_anchor_epochs,
            "min_star_epochs": min_star_epochs, "fit_position": fit_position,
+           "position_error_px": float(validate_position_error_px), "position_error_seed": int(validate_position_seed),
+           "pixel_scale": float(settings["pixel_scale"]),
            "position_bands": "".join(sorted(bands)) if fit_position == "joint" else "",
            "truth": fake_truth if fake_truth is None or isinstance(fake_truth, FakeTruth) else FakeTruth(fake_truth)}
 
@@ -468,6 +514,11 @@ def main(argv=None):
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--fit-position", choices=POSITION_MODES, default="none",
                         help="fit the position of the target: not at all, in each band, or jointly over bands")
+    parser.add_argument("--reject", action=argparse.BooleanOptionalAction, default=None,
+                        help="reject bad pixels and epochs from the residuals of the fit; default as in the config")
+    parser.add_argument("--validate-position-error", type=float, default=0.0, metavar="SIGMA_PX",
+                        help="VALIDATION ONLY: add a random error of this size per axis to every input position")
+    parser.add_argument("--validate-position-seed", type=int, default=0)
     parser.add_argument("--names-file", help="text file with one target name per line; default every bundle")
     parser.add_argument("--bands", default="griz")
     parser.add_argument("--config", help="campari yaml; default campari/decam/decam_config.yaml")
@@ -484,7 +535,9 @@ def main(argv=None):
     results = fit_batch(args.bundles, args.windows, args.out_dir, names=names, bands=args.bands, config=args.config,
                         workers=args.workers, overwrite=args.overwrite, min_epochs=args.min_epochs,
                         min_anchor_epochs=args.min_anchor_epochs, min_star_epochs=args.min_star_epochs,
-                        fake_truth=args.fake_truth, fit_position=args.fit_position,
+                        fake_truth=args.fake_truth, fit_position=args.fit_position, reject=args.reject,
+                        validate_position_error_px=args.validate_position_error,
+                        validate_position_seed=args.validate_position_seed,
                         progress=lambda line: print(line, flush=True))
     if len(results) == 0:
         print("nothing to fit")

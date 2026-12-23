@@ -60,6 +60,18 @@ photometry:
         min_total_snr: 15.0
         min_epochs: 3
         max_sigma_px: 0.3
+      # Rejection of bad pixels and epochs from the fit's own residuals, see campari/decam/reject.py for the method.
+      reject:
+        enabled: false
+        model_error: 0.054        # PSF-model error, fraction of the local flux. Measured on calibration stars
+        position_error_px: 0.3    # assumed error of the input position, if it is not fitted
+        seed_sigma: 5.0
+        grow_sigma: 3.0
+        max_chi2: 1.5
+        max_bad_fraction: 0.3
+        max_core_loss: 0.2
+        max_epoch_fraction: 0.3
+        max_touched_fraction: 0.5
 
   campari_io:
     # campari.plotting reads debug_dir on import. Nothing is written there unless a debug plot is asked for.
