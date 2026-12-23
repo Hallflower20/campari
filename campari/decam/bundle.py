@@ -299,11 +299,15 @@ class ShardIndex:
 
     def rows_for(self, names):
         """dict shard_id -> increasing row indices holding stamps of the given targets."""
-        keep = np.isin(self.name, np.asarray(list(names), dtype=str))
-        out = {}
-        for sid in np.unique(self.shard_id[keep]):
-            out[int(sid)] = np.sort(self.row[keep & (self.shard_id == sid)])
-        return out
+        keep = np.flatnonzero(np.isin(self.name, np.asarray(list(names), dtype=str)))
+        if keep.size == 0:
+            return {}
+        sid, row = self.shard_id[keep], self.row[keep]
+        order = np.lexsort((row, sid))
+        sid, row = sid[order], row[order]
+        starts = np.flatnonzero(np.r_[True, sid[1:] != sid[:-1]])
+        ends = np.r_[starts[1:], sid.size]
+        return {int(sid[a]): row[a:b] for a, b in zip(starts, ends)}
 
     def save(self, path):
         path = pathlib.Path(path)
