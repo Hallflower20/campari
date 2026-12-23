@@ -1,0 +1,281 @@
+"""Fit one DECam stamp bundle with campari, without a database.
+
+    table, cov = fit_bundle("SN.h5", band="r", mjd_start=56900, mjd_end=57100)
+
+Only epochs with mjd_start <= MJD <= mjd_end get a supernova flux. The others constrain the static scene.
+
+Errors on the FLUXCAL scale (zeropoint 27.5), each in its own column:
+
+FLUXERR_FIT   from the fit, whose pixel weights hold sky noise only
+FLUXERR_SRC   photon noise of the supernova
+FLUXERR_HOST  photon noise of the fitted host (Brout et al. 2019, arXiv:1811.02378, Sec. 3.4)
+FLUXERR_ZP    flux * zeropoint error. Common to every flux of an exposure, so NOT part of FLUXCALERR.
+FLUXCALERR    quadrature sum of the first three
+
+FLUX_FLAG is the block solver's flag for fluxes the data do not determine (0 is good, see campari.solver), and -1
+with the dense solver, which does not check. A flagged flux can have an infinite error.
+
+Both photon-noise terms are the noise that a PSF fit with uniform weights picks up from a per-pixel variance v:
+sum(PSF^2 v) / sum(PSF^2)^2. For the host this is exactly the Brout et al. expression. For the source it is
+flux * sum(PSF^3) / sum(PSF^2)^2, about 4/3 of the bare photon count for a Gaussian PSF; the paper does not
+write out its source term.
+
+These terms cover the photon noise of the epoch itself, not the host photon noise that enters the static scene
+through the other epochs. On simulations the pull width of FLUXCALERR is 1.0 to 1.1 for host photon variances of
+0.3 to 5 times the sky variance, and 1.3 at 50 times.
+"""
+
+import contextlib
+import os
+import pathlib
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import yaml
+from decam_cosmology.calibration.psf import DEFAULT_PHOT_STAMP
+from snappl.config import Config
+from snappl.logger import SNLogger
+
+from campari.decam.bundle import read_stampset
+from campari.decam.image import DEFAULT_IGNORED_DQ_CODES, DECamStampImage
+from campari.decam.psf import PSFExGridPSF
+
+DEFAULT_CONFIG = pathlib.Path(__file__).parent / "decam_config.yaml"
+FLUXCAL_ZP = 27.5
+
+
+@dataclass
+class BundleFit:
+    """Result of fit_stampset.
+
+    table : one row per fitted epoch in MJD order; flux columns are NaN where IN_WINDOW is False
+    flux_cov : covariance of FLUXCAL for the IN_WINDOW rows in table order (fit error only), or None if the
+        solver does not provide it
+    dropped : one row per epoch left out of the fit, with the reason
+    model : campari's lightcurve model object
+    """
+
+    table: pd.DataFrame
+    flux_cov: np.ndarray | None
+    dropped: pd.DataFrame
+    model: object = field(repr=False, default=None)
+
+
+@contextlib.contextmanager
+def campari_config(config=None, overrides=None):
+    """Make a config the snappl default inside the block.
+
+    config is a yaml path (default: decam_config.yaml). overrides maps dotted field names to values, e.g.
+    {"photometry.campari.grid_options.spacing": 2}.
+    """
+    cfg = Config.get(clone=Config.get(config or DEFAULT_CONFIG))
+    for name, value in (overrides or {}).items():
+        cfg.set_value(name, value)
+    previous = Config._default  # snappl has no public getter for this
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        yaml.safe_dump(cfg.value(), f)
+    try:
+        yield Config.get(f.name, setdefault=True, reread=True)
+    finally:
+        Config._default = previous
+        Config._configs.pop(str(pathlib.Path(f.name).resolve()), None)
+        os.unlink(f.name)
+
+
+def _load_run_one_object():
+    """Import campari's fit function. Must be called inside campari_config: campari.plotting reads the default
+    config when it is first imported."""
+    first_import = "campari.run_one_object" not in sys.modules
+    from campari.run_one_object import run_one_object
+    if first_import:
+        # The import switches the logger to DEBUG, which prints several lines per epoch.
+        SNLogger.set_level("WARNING")
+    return run_one_object
+
+
+def _drop_reasons(epochs):
+    """Why each epoch cannot be fitted; an empty string for usable epochs."""
+    reason = np.full(len(epochs), "", dtype=object)
+    reason[~(np.isfinite(epochs["sky_sigma"]) & (epochs["sky_sigma"] > 0))] = "bad sky_sigma"
+    reason[~np.isfinite(epochs["zp"])] = "no zeropoint"
+    for k in np.flatnonzero(epochs["status"] != 0):
+        reason[k] = f"status {epochs['status'][k]}"
+    return reason
+
+
+def fit_stampset(stampset, band, mjd_start, mjd_end, ra=None, dec=None, config=None, overrides=None,
+                 object_type="SN", nprocs=1):
+    """Fit one band of a StampSet. See fit_bundle for the parameters. Returns a BundleFit."""
+    ra = float(stampset.attrs["ra"] if ra is None else ra)
+    dec = float(stampset.attrs["dec"] if dec is None else dec)
+    name = str(stampset.attrs.get("name", "unnamed"))
+
+    sub = stampset.band(band)
+    reason = _drop_reasons(sub.epochs)
+    usable = reason == ""
+    bad = sub.epochs[~usable]
+    dropped = pd.DataFrame({"EXPNUM": bad["expnum"].astype(int), "CCDNUM": bad["ccdnum"].astype(int),
+                            "MJD": bad["mjd"].astype(float), "REASON": reason[~usable].astype(str)})
+    sub = sub.select(usable)
+    if len(sub) == 0:
+        raise ValueError(f"{name}: no usable {band}-band epochs ({len(dropped)} dropped)")
+    in_window = (sub.epochs["mjd"] >= mjd_start) & (sub.epochs["mjd"] <= mjd_end)
+
+    with campari_config(config, overrides) as cfg:
+        opt = cfg.value("photometry.campari")
+        grid = opt["grid_options"]
+        size = int(opt["cutout_size"])
+        if sub.stamp_size < size:
+            raise ValueError(f"{name}: stamps are {sub.stamp_size} px, smaller than cutout_size {size}")
+        if grid["type"] != "none" and np.all(in_window):
+            raise ValueError(f"{name}: no {band}-band epochs outside the supernova window, so the host and the "
+                             "supernova are degenerate")
+
+        decam = opt.get("decam") or {}
+        stamp_mode = decam.get("stamp_mode") or DEFAULT_PHOT_STAMP
+        ignored = decam.get("ignored_dq_codes")
+        ignored = DEFAULT_IGNORED_DQ_CODES if ignored is None else ignored
+        images = [DECamStampImage.from_stampset(sub, k, stamp_mode=stamp_mode, ignored_dq_codes=ignored)
+                  for k in range(len(sub))]
+        diaobj = SimpleNamespace(name=name, ra=ra, dec=dec, mjd_start=mjd_start, mjd_end=mjd_end)
+        gaussian_var = grid["gaussian_var"]
+        model = _load_run_one_object()(
+            diaobj=diaobj, object_type=object_type, image_list=images, size=size, band=band, fetch_SED=False,
+            sedlist=[None] * int(in_window.sum()),
+            subtract_background_method=opt["subtract_background_method"],
+            make_initial_guess=opt["make_initial_guess"], initial_flux_guess=opt["initial_flux_guess"],
+            weighting=opt["weighting"], method=opt["method"], grid_type=grid["type"], pixel=opt["pixel"],
+            spacing=grid["spacing"], percentiles=grid["percentiles"], subsize=grid["subsize"],
+            gaussian_var=gaussian_var if gaussian_var is not None and gaussian_var > 0 else None,
+            cutoff=grid["cutoff"], error_floor=grid["error_floor"], nprocs=nprocs)
+        table, flux_cov = _build_table(sub, model, size,
+                                       background_fitted=opt["subtract_background_method"] == "fit")
+    return BundleFit(table=table, flux_cov=flux_cov, dropped=dropped, model=model)
+
+
+def _build_table(sub, model, size, background_fitted):
+    """Per-epoch table and SN-flux covariance, both on the FLUXCAL scale."""
+    epochs = {(str(e["expnum"]), int(e["ccdnum"])): e for e in sub.epochs}
+    cutouts = model.cutout_image_list
+    n_total, n_det = len(cutouts), 0 if model.flux is None else len(model.flux)
+    n_grid = len(model.ra_grid)
+    shape = (n_total, size, size)
+    images = np.reshape(model.images, shape)
+    models = np.reshape(model.model_images, shape)
+    static = np.reshape(model.galaxy_only_model_images, shape)
+    used = np.reshape(model.wgt_matrix, shape) > 0
+    # Parameters are ordered: static grid, one background per image (if fitted), supernova fluxes.
+    if background_fitted:
+        sky = np.asarray(model.best_fit_model_values)[n_grid:n_grid + n_total]
+    else:
+        sky = np.zeros(n_total)
+    # Only the block solver flags fluxes that the data do not determine (see campari.solver).
+    flags = (getattr(model, "solver_diagnostics", None) or {}).get("flux_flag")
+    to_fluxcal = 10 ** (-0.4 * (model.common_zpt - FLUXCAL_ZP))
+
+    rows = []
+    for i, im in enumerate(cutouts):
+        e = epochs[(im.observation_id, im.sca)]
+        adu_to_common = 10 ** (0.4 * (model.common_zpt - float(e["zp"])))
+        good = used[i]
+        row = {
+            "SNID": model.diaobj.name, "RA": model.diaobj.ra, "DEC": model.diaobj.dec, "MJD": float(e["mjd"]),
+            "NIGHT": int(e["night"]), "EXPNUM": int(e["expnum"]), "CCDNUM": int(e["ccdnum"]),
+            "DETPOS": e["detpos"].decode(), "band": e["band"].decode(), "IN_WINDOW": i >= n_total - n_det,
+            "ZP": float(e["zp"]), "EZP": float(e["zp_err"]), "FWHM": float(e["fwhm_px"]),
+            "AIRMASS": float(e["airmass"]), "I10_OBS": float(e["i10obs"]), "I10_STD": float(e["i10std"]),
+            "SKY_FIT": sky[i] / adu_to_common,  # native ADU per pixel, on top of the sky removed at staging
+            "CHI2": float(np.sum(((images[i] - models[i]) / im.noise)[good] ** 2)), "NPIX": int(good.sum()),
+        }
+        # Unit-flux PSF of the target, on the pixels used in the fit.
+        xt, yt = im.get_wcs().world_to_pixel(model.diaobj.ra, model.diaobj.dec)
+        psf = PSFExGridPSF(stamp_size=size, image=im, _called_from_get_psf_object=True)
+        psf = psf.get_stamp(x=xt, y=yt, x0=size // 2, y0=size // 2)[good]
+        psf2 = np.sum(psf ** 2)
+        row["PSF_FRAC"] = float(psf.sum())  # fraction of the PSF flux on usable pixels
+
+        flux = fit_err = src_err = host_err = np.nan
+        row["FLUX_FLAG"] = 0
+        if row["IN_WINDOW"]:
+            j = i - (n_total - n_det)
+            flux, fit_err = model.flux[j] * to_fluxcal, model.sigma_flux[j] * to_fluxcal
+            row["FLUX_FLAG"] = -1 if flags is None else int(flags[j])
+            if psf2 > 0:
+                # Propagate the photon noise in electrons, then convert to FLUXCAL.
+                to_electrons = float(e["gain"]) / adu_to_common
+                host = (static[i] - sky[i])[good] * to_electrons
+                src_var = max(model.flux[j] * to_electrons, 0.0) * np.sum(psf ** 3) / psf2 ** 2
+                host_var = max(np.sum(host * psf ** 2), 0.0) / psf2 ** 2
+                src_err = np.sqrt(src_var) / to_electrons * to_fluxcal
+                host_err = np.sqrt(host_var) / to_electrons * to_fluxcal
+        total = np.sqrt(fit_err ** 2 + src_err ** 2 + host_err ** 2)
+        row.update({
+            "FLUXCAL": flux, "FLUXCALERR": total, "FLUX_OURS_BASESUB": flux, "FLUXERR_OURS_BASESUB": total,
+            "FLUXERR_FIT": fit_err, "FLUXERR_SRC": src_err, "FLUXERR_HOST": host_err,
+            "FLUXERR_ZP": abs(flux) * 0.4 * np.log(10) * row["EZP"],
+        })
+        rows.append(row)
+
+    # campari lists reference epochs first and then supernova epochs in MJD order. A stable sort on MJD keeps the
+    # supernova epochs in that order, so the covariance needs no reordering.
+    table = pd.DataFrame(rows).sort_values("MJD", kind="stable").reset_index(drop=True)
+    cov = getattr(model, "flux_cov", None)
+    return table, None if cov is None else np.asarray(cov) * to_fluxcal ** 2
+
+
+def fit_bundle(bundle_path, band, mjd_start, mjd_end, ra=None, dec=None, config=None, overrides=None,
+               object_type="SN", nprocs=1):
+    """Fit one band of a bundle file.
+
+    Parameters
+    ----------
+    bundle_path : object bundle written by campari.decam.bundle
+    band : single-letter band
+    mjd_start, mjd_end : the window in which the supernova may have flux
+    ra, dec : fit position in degrees; default is the position stored in the bundle
+    config : campari yaml file; default campari/decam/decam_config.yaml
+    overrides : dotted config field -> value, applied on top of config
+    object_type : "SN" or "star"
+    nprocs : processes used for model building
+
+    Returns
+    -------
+    (table, flux_cov), as described in BundleFit. Epochs with nonzero status, no zeropoint or no sky noise are
+    left out with a warning; use fit_stampset to get the list.
+    """
+    fit = fit_stampset(read_stampset(bundle_path), band, mjd_start, mjd_end, ra=ra, dec=dec, config=config,
+                       overrides=overrides, object_type=object_type, nprocs=nprocs)
+    if len(fit.dropped):
+        SNLogger.warning(f"{bundle_path} {band}: dropped {len(fit.dropped)} epochs: "
+                         f"{fit.dropped['REASON'].value_counts().to_dict()}")
+    return fit.table, fit.flux_cov
+
+
+def save_table(table, path):
+    """Write a fit table as parquet."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table.to_parquet(path, index=False)
+    return path
+
+
+def save_covariance(table, flux_cov, path):
+    """Write the SN-flux covariance as npz, with the EXPNUM, CCDNUM and MJD that label its rows."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = table[table["IN_WINDOW"]]
+    if np.shape(flux_cov) != (len(rows), len(rows)):
+        raise ValueError(f"Covariance shape {np.shape(flux_cov)} does not match {len(rows)} supernova epochs")
+    np.savez(path, flux_cov=flux_cov, expnum=rows["EXPNUM"], ccdnum=rows["CCDNUM"], mjd=rows["MJD"],
+             zeropoint=FLUXCAL_ZP)
+    return path
+
+
+def load_covariance(path):
+    """Read a file written by save_covariance as a dict of arrays."""
+    with np.load(path) as f:
+        return {key: f[key] for key in f.files}

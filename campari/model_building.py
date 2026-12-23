@@ -323,12 +323,16 @@ def construct_static_scene(ra=None, dec=None, sca_wcs=None, x_loc=None, y_loc=No
 
     # Loop over the grid points, draw a PSF at each one, and append to a list.
     galsim.ChromaticConvolution.resize_effective_prof_cache(10)
-    for a, (x, y) in enumerate(zip(x_sca.flatten(), y_sca.flatten())):
-        psfs[:, a] = psf_object.get_stamp(
-            x0=x_loc, y0=y_loc, x=x, y=y, flux=1.0
-        ).flatten()
-        if a % 10 == 0:
-            SNLogger.debug(f"Constructed PSF for {a} of {num_grid_points} grid points")
+    # A PSF class may offer get_stamps, which renders every grid point in one call (snappl's own classes do not).
+    if hasattr(psf_object, "get_stamps"):
+        psfs[:] = psf_object.get_stamps(x_sca.flatten(), y_sca.flatten(), x0=x_loc, y0=y_loc)
+    else:
+        for a, (x, y) in enumerate(zip(x_sca.flatten(), y_sca.flatten())):
+            psfs[:, a] = psf_object.get_stamp(
+                x0=x_loc, y0=y_loc, x=x, y=y, flux=1.0
+            ).flatten()
+            if a % 10 == 0:
+                SNLogger.debug(f"Constructed PSF for {a} of {num_grid_points} grid points")
     print_mem("Finished constructing static scene")
     galsim.ChromaticConvolution.resize_effective_prof_cache(1)
     galsim.ChromaticConvolution._effective_prof_cache.clear()
@@ -616,9 +620,10 @@ def build_model_for_one_image(image=None, ra=None, dec=None, grid_type=None, ra_
     # The PSF classes take the stamp's local WCS from image.get_wcs(), evaluated at SCA pixel coordinates, so
     # they must get the whole SCA WCS, not the cutout's. Passing the cutout itself gives a slightly wrong local
     # WCS (its CRPIX is shifted by the cutout origin). This stand-in carries only what the PSF code reads, with
-    # no pixel data.
+    # no pixel data. psf_handle is an optional per-image PSF model (e.g. DECam's PSFEx grid); None if absent.
     psf_image = SimpleNamespace(get_wcs=lambda wcsclass=None: whole_sca_wcs,
-                                band=image.band, observation_id=observation_id, sca=sca)
+                                band=image.band, observation_id=observation_id, sca=sca,
+                                psf_handle=getattr(image, "psf_handle", None))
 
     # Build the model for the background using the correct psf and the
     # grid we made in the previous section.

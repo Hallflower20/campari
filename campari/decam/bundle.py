@@ -88,6 +88,10 @@ _REQUIRED_STACKS = ("image", "mask", "psf_grid")
 
 # File attributes longer than this are stored as datasets under _LONG_ATTR_GROUP and read back as attributes.
 _MAX_ATTR_BYTES = 32000
+
+# Shard attributes that describe one exposure. Every other attribute that is identical in all the shards merged
+# into a bundle (recipe, stamp mode, fit radius, software digests) is copied to the bundle.
+_PER_SHARD_ATTRS = ("schema", "kind", "stamp_size", "expnum", "band", "ledger")
 _LONG_ATTR_GROUP = "long_attrs"
 
 
@@ -245,17 +249,21 @@ def merge_shards(shard_paths, out_dir, targets, target_kind="sn", names=None):
     -------
     dict name -> path of the bundle written. Targets with no stamp in any shard are omitted.
 
-    Rows are sorted by (band, mjd, expnum, ccdnum). A (expnum, ccdnum) pair that appears more than once
+    Shard attributes that are identical in every contributing shard (e.g. recipe, stamp mode, fit radius) are
+    copied to the bundles. Rows are sorted by (band, mjd, expnum, ccdnum). A (expnum, ccdnum) pair that appears more than once
     for a target is an error: it means two shards of the same exposure were given.
     """
     wanted = set(targets if names is None else names)
     per_target = {}
     recipes = set()
+    shared = None
     for sp in shard_paths:
         shard = read_stampset(sp)
         if len(shard) == 0:
             continue
         recipes.add(str(shard.attrs.get("recipe", "")))
+        common = {k: v for k, v in shard.attrs.items() if k not in _PER_SHARD_ATTRS}
+        shared = common if shared is None else {k: v for k, v in shared.items() if k in common and common[k] == v}
         row_names = np.char.decode(shard.epochs["name"])
         for name in (str(n) for n in np.unique(row_names)):
             if name in wanted:
@@ -276,6 +284,7 @@ def merge_shards(shard_paths, out_dir, targets, target_kind="sn", names=None):
             raise ValueError(f"Target {name} has duplicate (expnum, ccdnum) stamps; were shards of one "
                              "exposure given twice?")
         ra, dec = targets[name]
+        merged.attrs = dict(shared or {})
         written[name] = write_stampset(out_dir / f"{name}.h5", merged, "bundle", name=name, ra=float(ra),
                                        dec=float(dec), target_kind=target_kind, recipe=recipe)
     return written
