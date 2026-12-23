@@ -25,6 +25,9 @@ FLUXCALERR is NaN. Always select on USED.
 The error model (photometry.campari.decam.error_model, see campari.decam.errors) adds FLUXERR_REG, FLUXERR_SCALE,
 FLUXERR_SCENE and optionally FLUXERR_FLOOR to FLUXCALERR, and keeps the value without them in FLUXCALERR_RAW.
 
+With differential chromatic refraction on (campari.decam.dcr) there is a column DCR_PX, the displacement of the source
+towards the zenith in pixels, and RA and DEC are the position without it.
+
 Both photon-noise terms are the noise that a PSF fit with uniform weights picks up from a per-pixel variance v:
 sum(PSF^2 v) / sum(PSF^2)^2. For the host this is exactly the Brout et al. expression. For the source it is
 flux * sum(PSF^3) / sum(PSF^2)^2, about 4/3 of the bare photon count for a Gaussian PSF; the paper does not
@@ -52,6 +55,7 @@ from decam_cosmology.calibration.psf import DEFAULT_PHOT_STAMP, LANCZOS_A, parse
 from snappl.config import Config
 from snappl.logger import SNLogger
 
+from campari.decam import dcr as refraction
 from campari.decam import errors
 from campari.decam import position as positions
 from campari.decam import reject as rejects
@@ -216,17 +220,17 @@ def _warn_whole_spacing(spacing):
 
 
 def fit_stampset(stampset, band, mjd_start=None, mjd_end=None, ra=None, dec=None, config=None, overrides=None,
-                 object_type="SN", nprocs=1, intervals=None, fit_position=False):
+                 object_type="SN", nprocs=1, intervals=None, fit_position=False, dcr=None):
     """Fit one band of a StampSet. See fit_bundle for the parameters. Returns a BundleFit."""
     fits = fit_bands(stampset, [band], mjd_start, mjd_end, ra=ra, dec=dec, config=config, overrides=overrides,
-                     object_type=object_type, nprocs=nprocs, intervals=intervals, fit_position=fit_position)
+                     object_type=object_type, nprocs=nprocs, intervals=intervals, fit_position=fit_position, dcr=dcr)
     if isinstance(fits[band], Exception):
         raise fits[band]
     return fits[band]
 
 
 def fit_bands(stampset, bands, mjd_start=None, mjd_end=None, ra=None, dec=None, config=None, overrides=None,
-              object_type="SN", nprocs=1, intervals=None, fit_position=False, timer=None):
+              object_type="SN", nprocs=1, intervals=None, fit_position=False, timer=None, dcr=None):
     """Fit several bands of a StampSet.
 
     With fit_position=True all bands share one fitted position. Otherwise they have nothing in common, and are
@@ -237,7 +241,11 @@ def fit_bands(stampset, bands, mjd_start=None, mjd_end=None, ra=None, dec=None, 
 
     timer : StageTimer that is given the seconds spent on "images", "build" (cutouts, weights, PSF models and, for a
         plain fit, the solution), "position", "reject", "models" (model images) and "table" (table and error model)
+    dcr : campari.decam.dcr.DCRSettings; None for no refraction
     """
+    dcr = dcr if dcr is not None and dcr.enabled else None
+    if dcr is not None and dcr.mode == "fit" and not fit_position:
+        raise ValueError("The amplitude of the refraction can only be fitted together with the position")
     timer = StageTimer() if timer is None else timer
     ra = float(stampset.attrs["ra"] if ra is None else ra)
     dec = float(stampset.attrs["dec"] if dec is None else dec)
@@ -260,7 +268,7 @@ def fit_bands(stampset, bands, mjd_start=None, mjd_end=None, ra=None, dec=None, 
                     sub, dropped, arguments = _fit_arguments(stampset, band, intervals, ra, dec, opt, object_type,
                                                              nprocs)
                     run = _load_run_one_object()
-                if fit_position or rejecting.enabled:
+                if fit_position or rejecting.enabled or dcr is not None:
                     with timer("build"):
                         prepared[band] = (sub, dropped, *run(**arguments, prepare_only=True,
                                                              reweightable=rejecting.enabled))
@@ -272,21 +280,42 @@ def fit_bands(stampset, bands, mjd_start=None, mjd_end=None, ra=None, dec=None, 
             except Exception as e:
                 fits[band] = e
         if prepared:
+            refractions = [_refraction(band, p[2], p[0], float(opt["pixel_scale"]), ra, dec, dcr)
+                           for band, p in prepared.items()] if dcr is not None else None
             position, rejections = _settle([p[2] for p in prepared.values()], [p[0] for p in prepared.values()], opt,
-                                           fit_position, rejecting, timer)
-            for (band, (sub, dropped, problem, finish)), rejection in zip(prepared.items(), rejections):
+                                           fit_position, rejecting, timer, refractions)
+            for k, ((band, (sub, dropped, problem, finish)), rejection) in enumerate(zip(prepared.items(), rejections)):
                 extra = None
                 if position is not None and position.moved:
-                    extra = positions.flux_covariance_from_position(problem.solution, position.cov)
+                    extra = positions.flux_covariance_from_position(problem.solution, position.cov_of_band(k))
                 with timer("models"):
                     model = finish()
                 with timer("table"):
                     fits[band] = _bundle_fit(sub, dropped, model, opt, position, extra, rejection,
                                              problem.initial_weights)
+                    if refractions is not None:
+                        _add_displacement(fits[band].table, problem, refractions[k], float(opt["pixel_scale"]))
     return {band: fits[band] for band in bands}
 
 
-def _settle(problems, epochs, opt, fit_position, rejecting, timer):
+def _refraction(band, problem, epochs, pixel_scale, ra, dec, settings):
+    """Give one band's BlockFit the refraction asked for."""
+    rows = _image_epochs(problem, epochs)
+    vectors = refraction.zenith_vectors(ra, dec, rows["mjd"], rows["exptime"])
+    sigma = settings.prior_sigma_px[band] * pixel_scale if settings.mode == "fit" else None
+    return refraction.Refraction(problem, vectors, settings.amplitude(band) * pixel_scale, sigma,
+                                 settings.validation(band) * pixel_scale)
+
+
+def _add_displacement(table, problem, refracted, pixel_scale):
+    """Column DCR_PX: displacement towards the zenith in pixels, NaN for the epochs without a flux."""
+    length = np.hypot(*refracted.vectors.T) * refracted.amplitude / pixel_scale
+    index = {(int(im.observation_id), int(im.sca)): k for k, im in enumerate(problem.images)}
+    rows = [index[key] for key in zip(table["EXPNUM"], table["CCDNUM"])]
+    table["DCR_PX"] = np.where(table["IN_WINDOW"], length[rows], np.nan)
+
+
+def _settle(problems, epochs, opt, fit_position, rejecting, timer, refractions=None):
     """Position and rejections of the bands of one target. Leaves every problem with its final solution.
 
     With both on, they alternate: a wrong position leaves residuals that look like artefacts, and artefacts pull the
@@ -304,9 +333,15 @@ def _settle(problems, epochs, opt, fit_position, rejecting, timer):
 
     def locate():
         with timer("position"):
-            return positions.fit_position(problems, pixel_scale, settings, registration) if fit_position else None
+            if not fit_position:
+                return None
+            free = refractions if refractions is not None and refractions[0].free else None
+            return positions.fit_position(problems, pixel_scale, settings, registration, free)
 
     if not rejecting.enabled:
+        if not fit_position:  # only with refraction: a plain fit does not come here
+            for problem in problems:
+                problem.adopt(problem.evaluate((0.0, 0.0), positions.FINITE_DIFFERENCE_PX * pixel_scale))
         return locate(), [None] * len(problems)
 
     position = locate()
@@ -513,7 +548,7 @@ def _build_table(sub, model, size, background_fitted, position_cov=None, rejecti
 
 
 def fit_bundle(bundle_path, band, mjd_start=None, mjd_end=None, ra=None, dec=None, config=None, overrides=None,
-               object_type="SN", nprocs=1, intervals=None, fit_position=False):
+               object_type="SN", nprocs=1, intervals=None, fit_position=False, dcr=None):
     """Fit one band of a bundle file.
 
     Parameters
@@ -529,6 +564,7 @@ def fit_bundle(bundle_path, band, mjd_start=None, mjd_end=None, ra=None, dec=Non
     intervals : list of disjoint (start, end) in time order, instead of mjd_start and mjd_end, if the supernova may have
         flux in several separate windows
     fit_position : fit the position too, see campari.decam.position. RA and DEC in the table are the position used.
+    dcr : campari.decam.dcr.DCRSettings for differential chromatic refraction of the source; default none
 
     Returns
     -------
@@ -538,7 +574,7 @@ def fit_bundle(bundle_path, band, mjd_start=None, mjd_end=None, ra=None, dec=Non
     """
     fit = fit_stampset(read_stampset(bundle_path), band, mjd_start, mjd_end, ra=ra, dec=dec, config=config,
                        overrides=overrides, object_type=object_type, nprocs=nprocs, intervals=intervals,
-                       fit_position=fit_position)
+                       fit_position=fit_position, dcr=dcr)
     if len(fit.dropped):
         SNLogger.warning(f"{bundle_path} {band}: dropped {len(fit.dropped)} epochs: "
                          f"{fit.dropped['REASON'].value_counts().to_dict()}")

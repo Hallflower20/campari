@@ -3,7 +3,7 @@
     python -m campari.decam.fit_batch --bundles <dir> --windows <table> [<table> ...] --out-dir <dir>
         [--fit-position none|band|joint] [--fake-truth <shards>/fakes] [--names-file f] [--bands griz]
         [--config yaml] [--workers N] [--overwrite] [--reject] [--error-model]
-        [--validate-position-error SIGMA_PX]
+        [--validate-position-error SIGMA_PX] [--dcr none|colour|fit] [--dcr-colours table] [--validate-dcr PX]
 
 Windows of real targets come from campari.decam.windows, those of injected fakes from the fake plan. A name may be in
 one table only.
@@ -28,6 +28,10 @@ then have a column USED, and markers have reject_status, the numbers rejected an
 --validate-position-error moves the input position of every target by a random amount, to test what a wrong position
 does to the fluxes. It is for validation on stars and fakes only. The error is recorded in every marker and in
 fit_config.json.
+
+With --dcr the source is displaced along the direction to the zenith, see campari.decam.dcr. The markers then have
+dcr_px, the amplitude in pixels per tan(z), dcr_px_err if it was fitted, dcr_mode, and dcr_gi, the g-i from the table
+given with --dcr-colours. --validate-dcr adds a known displacement, for stars and fakes only.
 
 Status is "done", "failed" (with the exception) or "skipped" (too few epochs). A rerun redoes a fit unless its
 marker says "done" for the same window and staging recipe. fit_config.json holds the config of the directory, and a
@@ -78,6 +82,8 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from campari.decam.bundle import StampSet, read_stampset  # noqa: E402
+from campari.decam.dcr import MODES as DCR_MODES  # noqa: E402
+from campari.decam.dcr import DCRSettings  # noqa: E402
 from campari.decam.runner import (StageTimer, campari_config, drop_reasons, fit_bands, preload,  # noqa: E402
                                   save_covariance, save_table)
 from campari.decam.windows import in_intervals, parse_intervals, read_windows  # noqa: E402
@@ -257,6 +263,41 @@ def _position_summary(fit):
     return summary
 
 
+def read_colours(path):
+    """(dict name -> g-i, digest) from a table with columns name and gi (csv or parquet), rows without gi left out."""
+    path = pathlib.Path(path)
+    table = pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path, dtype={"name": str})
+    table = table[np.isfinite(table["gi"].astype(float))]
+    if table["name"].duplicated().any():
+        raise ValueError(f"{path}: a name appears more than once")
+    colours = dict(zip(table["name"].astype(str), table["gi"].astype(float)))
+    return colours, hashlib.sha256(json.dumps(sorted(colours.items())).encode()).hexdigest()[:16]
+
+
+def _dcr_settings(name, job):
+    """DCRSettings of one target, or None if refraction is off."""
+    if job["dcr"] == "none" and not job["dcr_validation_px"]:
+        return None
+    gi = job["dcr_colours"].get(name)
+    if job["dcr"] == "colour" and gi is None:
+        raise ValueError(f"no g-i for {name} in the table of colours")
+    return DCRSettings(mode=job["dcr"], gi=gi, validation_px=job["dcr_validation_px"])
+
+
+def _dcr_summary(settings, band, position, k, pixel_scale):
+    """Marker entries that describe the refraction used in the k-th fitted band."""
+    if settings is None:
+        return {}
+    summary = {"dcr_mode": settings.mode, "dcr_gi": settings.gi, "dcr_px": settings.amplitude(band)}
+    if settings.validation_px:
+        summary["validation_dcr_px"] = settings.validation(band)
+    if position is not None and position.amplitudes:
+        summary["dcr_px"] = position.amplitudes[k] / pixel_scale
+        if position.moved:
+            summary["dcr_px_err"] = float(np.sqrt(position.cov_full[2 + k, 2 + k])) / pixel_scale
+    return summary
+
+
 def _rejection_summary(rejection, table):
     """Marker entries that say what was rejected."""
     if rejection is None:
@@ -295,6 +336,7 @@ def _fit_group(stampset, name, bands, window, out_dir, job, read_seconds=0.0):
         if markers[band]["status"] != "skipped":
             parts.append(part)
     ready = [band for band in bands if markers[band]["status"] != "skipped"]
+    dcr = _dcr_settings(name, job) if ready else None
     fits = {}
     if ready:
         overrides = dict(job["overrides"])
@@ -304,7 +346,9 @@ def _fit_group(stampset, name, bands, window, out_dir, job, read_seconds=0.0):
         fits = fit_bands(StampSet.concatenate(parts, attrs=stampset.attrs), ready, ra=ra, dec=dec,
                          intervals=parse_intervals(window["intervals"]), config=job["config"], overrides=overrides,
                          object_type="star" if is_star else "SN", fit_position=job["fit_position"] != "none",
-                         timer=timer)
+                         timer=timer, dcr=dcr)
+    # Bands in the order of the parameters of the joint fit, which leaves out those that failed.
+    fitted = [band for band in ready if not isinstance(fits[band], Exception)]
 
     done = []
     for band in bands:
@@ -332,7 +376,8 @@ def _fit_group(stampset, name, bands, window, out_dir, job, read_seconds=0.0):
             dof = int(used["NPIX"].sum()) - n_scene - len(used) - int(used["IN_WINDOW"].sum())
             marker |= {"status": "done", "n_flagged": int(np.sum(fit.table["FLUX_FLAG"] > 0)),
                        "chi2_dof": float(used["CHI2"].sum() / dof) if dof > 0 else None,
-                       **_position_summary(fit), **validation, **rejection}
+                       **_position_summary(fit), **validation, **rejection,
+                       **_dcr_summary(dcr, band, fit.position, fitted.index(band), job["pixel_scale"])}
         done.append(marker)
 
     # Markers last, when the time is known. Bands fitted together share it equally.
@@ -457,7 +502,8 @@ def _run_pool(tasks, job, workers):
 def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, overrides=None, workers=1,
               overwrite=False, min_epochs=10, min_anchor_epochs=5, min_star_epochs=1, write_summary=True,
               progress=None, fake_truth=None, fit_position="none", reject=None, error_model=None,
-              validate_position_error_px=0.0, validate_position_seed=0):
+              validate_position_error_px=0.0, validate_position_seed=0, dcr="none", dcr_colours=None,
+              validate_dcr_px=0.0):
     """Fit all bands of many targets. See the module docstring for the files written.
 
     Parameters
@@ -484,6 +530,11 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
         the config
     validate_position_error_px : FOR VALIDATION ONLY. Gaussian error per axis, in pixels, added to the input position of
         every target. Depends only on the target's name and validate_position_seed.
+    dcr : differential chromatic refraction of the source: "none", "colour" (fixed by its g-i) or "fit" (needs
+        fit_position); see campari.decam.dcr
+    dcr_colours : table with columns name and gi (g-i, DES system). For "fit" it is optional and sets the prior.
+    validate_dcr_px : FOR VALIDATION ONLY. Displaces the model's source so that one without refraction looks as if it
+        had this amplitude in g, in pixels per tan(z), and one in proportion in the other bands.
 
     Returns
     -------
@@ -510,6 +561,17 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
         raise ValueError("validate_position_error_px must be 0 or positive")
     validation = {"validate_position_error_px": float(validate_position_error_px),
                   "validate_position_seed": int(validate_position_seed)} if validate_position_error_px else {}
+    if dcr not in DCR_MODES:
+        raise ValueError(f"dcr must be one of {DCR_MODES}, not {dcr!r}")
+    if dcr == "fit" and fit_position == "none":
+        raise ValueError("dcr='fit' needs fit_position")
+    if dcr == "colour" and dcr_colours is None:
+        raise ValueError("dcr='colour' needs dcr_colours")
+    if not np.isfinite(validate_dcr_px):
+        raise ValueError("validate_dcr_px must be finite")
+    colours, colours_digest = read_colours(dcr_colours) if dcr != "none" and dcr_colours is not None else ({}, None)
+    if dcr != "none" or validate_dcr_px:  # not recorded when off, so that directories of earlier code stay valid
+        validation |= {"dcr": dcr, "dcr_colours": colours_digest, "validate_dcr_px": float(validate_dcr_px)}
     settings, digest = effective_config(config, overrides, fit_position, validation)
     _claim_directory(out_dir, settings, digest)
     job = {"bundles": str(bundles), "out_dir": str(out_dir), "bands": list(bands), "config": config,
@@ -518,6 +580,7 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
            "min_star_epochs": min_star_epochs, "fit_position": fit_position,
            "position_error_px": float(validate_position_error_px), "position_error_seed": int(validate_position_seed),
            "pixel_scale": float(settings["pixel_scale"]),
+           "dcr": dcr, "dcr_colours": colours, "dcr_validation_px": float(validate_dcr_px),
            "position_bands": "".join(sorted(bands)) if fit_position == "joint" else "",
            "truth": fake_truth if fake_truth is None or isinstance(fake_truth, FakeTruth) else FakeTruth(fake_truth)}
 
@@ -587,6 +650,11 @@ def main(argv=None):
     parser.add_argument("--validate-position-error", type=float, default=0.0, metavar="SIGMA_PX",
                         help="VALIDATION ONLY: add a random error of this size per axis to every input position")
     parser.add_argument("--validate-position-seed", type=int, default=0)
+    parser.add_argument("--dcr", choices=DCR_MODES, default="none",
+                        help="differential chromatic refraction of the source: off, fixed by its g-i, or fitted")
+    parser.add_argument("--dcr-colours", metavar="TABLE", help="table with columns name and gi, csv or parquet")
+    parser.add_argument("--validate-dcr", type=float, default=0.0, metavar="PX",
+                        help="VALIDATION ONLY: displace every source by this many pixels per tan(z) in g, less in riz")
     parser.add_argument("--names-file", help="text file with one target name per line; default every bundle")
     parser.add_argument("--bands", default="griz")
     parser.add_argument("--config", help="campari yaml; default campari/decam/decam_config.yaml")
@@ -607,7 +675,8 @@ def main(argv=None):
                         fake_truth=args.fake_truth, fit_position=args.fit_position, reject=args.reject,
                         error_model=args.error_model,
                         validate_position_error_px=args.validate_position_error,
-                        validate_position_seed=args.validate_position_seed,
+                        validate_position_seed=args.validate_position_seed, dcr=args.dcr,
+                        dcr_colours=args.dcr_colours, validate_dcr_px=args.validate_dcr,
                         progress=lambda line: print(line, flush=True))
     if len(results) == 0:
         print("nothing to fit")

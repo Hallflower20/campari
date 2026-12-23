@@ -37,6 +37,11 @@ Epochs. Registration errors of the exposures look like an offset of the transien
 registration_covariance. At least min_epochs free-flux epochs are required, so that one badly registered exposure
 does not decide.
 
+Refraction. With differential chromatic refraction (campari.decam.dcr) in mode "fit", each band brings one more
+parameter, the amplitude of the displacement along the direction to the zenith. It is fitted together with the offset,
+in the same equations, and shares its safeguards: if the input position is kept, the amplitude is kept at the centre of
+its prior.
+
 Steps. A step is at most max_step_px, about where the PSF stops being linear in the offset, and is halved until the
 objective (chi-square plus prior) does not increase.
 """
@@ -87,6 +92,8 @@ class PositionFit:
     iterations : Gauss-Newton steps taken
     evaluations : scene solutions computed, over all steps (each covers all bands)
     chi2_drop : decrease of chi-square from the input position to fitted_offset
+    amplitudes : amplitude of the refraction used in each band, arcsec per tan(z); empty unless they were fitted
+    cov_full : covariance of (east, north, amplitudes), of which cov is the first part; None unless they were fitted
     """
 
     status: str
@@ -99,10 +106,19 @@ class PositionFit:
     evaluations: int
     chi2_drop: float
     cov_registration: np.ndarray | None = None
+    amplitudes: tuple = ()
+    cov_full: np.ndarray | None = None
 
     @property
     def moved(self):
         return self.status == "converged"
+
+    def cov_of_band(self, k):
+        """Covariance of the parameters that move the transient in band k (in the order of the problems)."""
+        if not self.amplitudes:
+            return self.cov
+        rows = [0, 1, 2 + k]
+        return self.cov_full[np.ix_(rows, rows)]
 
 
 def total_snr(solutions):
@@ -112,28 +128,37 @@ def total_snr(solutions):
     return float(np.sqrt(max(np.sum(z ** 2) - count, 0.0)))
 
 
-def fit_position(problems, pixel_scale, settings=PositionSettings(), registration=None):
+def fit_position(problems, pixel_scale, settings=PositionSettings(), registration=None, refractions=None):
     """Fit one offset common to several bands, and leave each band's fit at the position to be used.
 
     problems : list of campari.run_one_object.BlockFit made with movable=True, one per band
     pixel_scale : arcsec per pixel
     registration : per band, the registration error per axis in arcsec of each free-flux epoch, in the order of the
         band's fluxes; None to leave it out of the covariance
+    refractions : campari.decam.dcr.Refraction of each problem, all with a prior, to fit their amplitudes too
 
     Returns a PositionFit. Every problem has adopted its solution at the returned offset.
     """
     step_size = FINITE_DIFFERENCE_PX * pixel_scale
     prior = np.eye(2) / (settings.prior_sigma_px * pixel_scale) ** 2
+    start = np.zeros(2)
+    if refractions:
+        width = [settings.prior_sigma_px * pixel_scale] * 2 + [r.prior_sigma for r in refractions]
+        prior = np.diag(np.array(width, float) ** -2)
+        start = np.array([0.0, 0.0] + [r.centre for r in refractions])
     evaluations = 0
+
+    def offset_of(k, q):
+        q = tuple(float(v) for v in q)
+        return (*q[:2], q[2 + k]) if refractions else q
 
     def evaluate(q):
         nonlocal evaluations
         evaluations += 1
-        solutions = [p.evaluate(tuple(float(v) for v in q), step_size) for p in problems]
+        solutions = [p.evaluate(offset_of(k, q), step_size) for k, p in enumerate(problems)]
         chi2 = sum(s.chi2_total for s in solutions)
-        return solutions, chi2, chi2 + sum(s.penalty for s in solutions) + q @ prior @ q
+        return solutions, chi2, chi2 + sum(s.penalty for s in solutions) + (q - start) @ prior @ (q - start)
 
-    start = np.zeros(2)
     solutions, chi2_start, objective = evaluate(start)
     at_start = solutions
     n_epochs = sum(int(np.isfinite(s.flux_sigma).sum()) for s in solutions)
@@ -142,15 +167,23 @@ def fit_position(problems, pixel_scale, settings=PositionSettings(), registratio
         used = solutions if status == "converged" else at_start
         for problem, solution in zip(problems, used):
             problem.adopt(solution)
-        fitted = None if q is None else tuple(float(v) for v in q)
-        extra = None
+        fitted = None if q is None else tuple(float(v) for v in q[:2])
+        extra = full = None
         if cov is not None and registration is not None:
             extra = registration_covariance(solutions, registration)
-            cov = cov + extra
+            if not refractions:
+                cov = cov + extra
+            else:
+                cov = cov.copy()
+                cov[:2, :2] += extra
+        if refractions:
+            amplitudes = q if status == "converged" else start
+            full, cov = cov, None if cov is None else cov[:2, :2]
         return PositionFit(status=status, offset=fitted if status == "converged" else (0.0, 0.0), cov=cov,
                            fitted_offset=fitted, total_snr=total_snr(used), n_epochs=n_epochs, iterations=iterations,
                            evaluations=evaluations, chi2_drop=0.0 if chi2 is None else float(chi2_start - chi2),
-                           cov_registration=extra)
+                           cov_registration=extra, cov_full=full,
+                           amplitudes=tuple(float(v) for v in amplitudes[2:]) if refractions else ())
 
     if n_epochs < settings.min_epochs:
         return result("few_epochs")
@@ -160,8 +193,8 @@ def fit_position(problems, pixel_scale, settings=PositionSettings(), registratio
     q, chi2, converged = start, chi2_start, False
     for iteration in range(1, settings.max_iterations + 1):
         fisher, gradient = _sum_terms(solutions)
-        step = np.linalg.solve(fisher + prior, gradient - prior @ q)
-        length = np.hypot(*step) / pixel_scale
+        step = np.linalg.solve(fisher + prior, gradient - prior @ (q - start))
+        length = _length(step) / pixel_scale
         if length < settings.tolerance_px:
             converged = True
             break
@@ -173,7 +206,7 @@ def fit_position(problems, pixel_scale, settings=PositionSettings(), registratio
             if trial[2] <= objective + allowance:
                 break
             step = step / 2
-            if np.hypot(*step) / pixel_scale < settings.tolerance_px:
+            if _length(step) / pixel_scale < settings.tolerance_px:
                 trial = None
                 break
         if trial is None:  # no descent even for negligible steps: this is the minimum to within the tolerance
@@ -187,17 +220,33 @@ def fit_position(problems, pixel_scale, settings=PositionSettings(), registratio
     cov = np.linalg.inv(fisher + prior)
     if not converged:
         return result("not_converged", q, cov, iteration, chi2)
-    if np.hypot(*q) > settings.max_offset_px * pixel_scale:
+    if np.hypot(*q[:2]) > settings.max_offset_px * pixel_scale:
         return result("out_of_bounds", q, cov, iteration, chi2)
+    if refractions:  # the information on the position alone, with the priors of the amplitudes
+        amplitude_prior = prior.copy()
+        amplitude_prior[:2, :2] = 0
+        fisher = np.linalg.inv(np.linalg.pinv(fisher + amplitude_prior, hermitian=True)[:2, :2])
     smallest = np.linalg.eigvalsh(fisher)[0]  # without the prior, which would hide a missing constraint
     if smallest <= (settings.max_sigma_px * pixel_scale) ** -2:
         return result("poorly_constrained", q, cov, iteration, chi2)
     return result("converged", q, cov, iteration, chi2)
 
 
+def _length(step):
+    """Largest displacement that a step brings, at tan(z) = 1 for the amplitudes of refraction."""
+    return np.hypot(*step) if len(step) == 2 else max(np.hypot(*step[:2]), np.abs(step[2:]).max())
+
+
 def _sum_terms(solutions):
     terms = [s.shape_terms()[:2] for s in solutions]
-    return sum(t[0] for t in terms), sum(t[1] for t in terms)
+    if len(terms[0][1]) == 2:
+        return sum(t[0] for t in terms), sum(t[1] for t in terms)
+    fisher, gradient = np.zeros((2 + len(terms),) * 2), np.zeros(2 + len(terms))
+    for k, (f, g) in enumerate(terms):  # the position is common to the bands, each amplitude belongs to one
+        rows = [0, 1, 2 + k]
+        fisher[np.ix_(rows, rows)] += f
+        gradient[rows] += g
+    return fisher, gradient
 
 
 def registration_covariance(solutions, scatter):
@@ -218,7 +267,7 @@ def registration_covariance(solutions, scatter):
     """
     total, pulled = np.zeros((2, 2)), np.zeros((2, 2))
     for solution, errors in zip(solutions, scatter):
-        for information, error in zip(solution.shape_information(), errors):
+        for information, error in zip(solution.shape_information()[:, :2, :2], errors):
             total += information
             pulled += error * information
     weighted = np.linalg.solve(total, pulled)
