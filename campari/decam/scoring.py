@@ -135,9 +135,7 @@ def load_benchmark(table=DEFAULT_BENCHMARK, cid_list=None, sfft="export", export
         One row per benchmark epoch with the columns in ``BENCHMARK_COLUMNS`` (renamed).
     """
     columns = list(BENCHMARK_COLUMNS)
-    assert_blind_columns(columns)
-    frame = pq.read_table(assert_blind_path(table), columns=columns).to_pandas()
-    frame = frame.rename(columns=BENCHMARK_COLUMNS)
+    frame = _des_field(_read_benchmark_columns(table, columns).rename(columns=BENCHMARK_COLUMNS))
     cid_path = assert_blind_path(cid_list or data_file("des_sn5yr_hd_cids.csv"))
     cids = pd.read_csv(cid_path, comment="#", dtype=str)
     assert_blind_columns(cids.columns)
@@ -149,6 +147,29 @@ def load_benchmark(table=DEFAULT_BENCHMARK, cid_list=None, sfft="export", export
     elif sfft != "matched":
         raise ValueError(f"sfft must be 'export' or 'matched', not {sfft!r}")
     return frame.drop(columns=["dir"])
+
+
+# The DES field (C3, S1, ...) of every row. In the 2026-12-19 matched-epoch table the column FIELD holds the name of
+# the pipeline's pointing for the seasons 2013 and 2014 ("P052648m28100-x2013-2014") and the DES field only from 2015
+# on, so a cut on FIELD silently dropped two seasons.
+DES_FIELD_COLUMN = "FIELD_des"
+
+
+def _read_benchmark_columns(table, columns):
+    """The named columns of a matched-epoch table, with the DES field column added if the table has one."""
+    table = assert_blind_path(table)
+    if DES_FIELD_COLUMN in pq.read_schema(table).names and DES_FIELD_COLUMN not in columns:
+        columns = list(columns) + [DES_FIELD_COLUMN]
+    assert_blind_columns(columns)
+    return pq.read_table(table, columns=columns).to_pandas()
+
+
+def _des_field(frame):
+    """FIELD becomes the DES field; the table's own FIELD (a pointing name in some seasons) is kept as POINTING."""
+    if DES_FIELD_COLUMN in frame:
+        frame["POINTING"] = frame["FIELD"]
+        frame["FIELD"] = frame.pop(DES_FIELD_COLUMN)
+    return frame
 
 
 def _sfft_from_export(frame, export):
@@ -950,9 +971,7 @@ BENCHMARK_KEYS = ["DES_SNID", "band", "FIELD", "night", "EXPNUM", "CCDNUM", "MJD
 
 def load_benchmark_keys(table=DEFAULT_BENCHMARK, cid_list=None):
     """The identifying columns of the benchmark rows, without any flux or S/N (for coverage checks)."""
-    assert_blind_columns(BENCHMARK_KEYS)
-    frame = pq.read_table(assert_blind_path(table), columns=BENCHMARK_KEYS).to_pandas()
-    frame = frame.rename(columns=BENCHMARK_COLUMNS)
+    frame = _des_field(_read_benchmark_columns(table, BENCHMARK_KEYS).rename(columns=BENCHMARK_COLUMNS))
     cids = pd.read_csv(assert_blind_path(cid_list or data_file("des_sn5yr_hd_cids.csv")), comment="#", dtype=str)
     frame["SNID"] = frame["SNID"].astype(str).str.strip()
     keep = set(cids.loc[cids["IDSURVEY"] == "10", "CID"].str.strip())

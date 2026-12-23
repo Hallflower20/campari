@@ -153,6 +153,27 @@ def make_curves(n_sn=40, n_night=12, err_a=10.0, err_b=10.0, offset=0.0, seed=3,
     return pd.DataFrame(a), pd.DataFrame(b)
 
 
+def test_field_is_the_des_field_in_every_season(tmp_path):
+    """A matched-epoch table may name the pointing in FIELD for some seasons; the DES field then comes from FIELD_des,
+    in the full table and in the keys-only one, so that a cut on fields keeps every season."""
+    inverse = {v: k for k, v in scoring.BENCHMARK_COLUMNS.items()}
+    rows = make_bench().assign(REQ="r", BATCH="b", dir="d", det=1, kind="k", n_exp=1).rename(columns=inverse)
+    rows["FIELD_des"] = rows["FIELD"]
+    early = rows["DES_SNID"].isin(["100", "103"])  # one supernova of each field, as if from an early season
+    rows.loc[early, "FIELD"] = "P042821p00001-x2013-2014"
+    rows.to_parquet(tmp_path / "rows.parquet")
+    pd.DataFrame({"CID": [str(100 + k) for k in range(6)], "IDSURVEY": "10"}).to_csv(tmp_path / "cids.csv", index=False)
+
+    bench = scoring.load_benchmark(tmp_path / "rows.parquet", tmp_path / "cids.csv", sfft="matched")
+    assert sorted(bench["FIELD"].unique()) == ["C3", "S1"]
+    assert set(bench.loc[bench["SNID"].isin(["100", "103"]), "POINTING"]) == {"P042821p00001-x2013-2014"}
+    keys = scoring.load_benchmark_keys(tmp_path / "rows.parquet", tmp_path / "cids.csv")
+    assert sorted(keys["FIELD"].unique()) == ["C3", "S1"] and len(keys) == len(bench)
+    scores, _ = scoring.score_methods(bench, {"sfft": scoring.SFFT}, fields=["S1"], thresholds=(5,), bands=("gr",),
+                                      n_boot=20)
+    assert scores["n_sne"].iloc[0] == 3  # all three S1 supernovae, the early-season one included
+
+
 def test_join_pair_nightly_single_and_unmatched():
     base = {"SNID": "s", "band": "g", "FLUXCALERR": 2.0}
     a = pd.DataFrame(
