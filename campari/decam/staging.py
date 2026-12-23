@@ -19,6 +19,7 @@ Command line::
 
 import argparse
 import dataclasses
+import functools
 import hashlib
 import importlib
 import json
@@ -26,6 +27,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -42,6 +44,9 @@ from campari.decam import bundle
 from campari.decam import targets as tg
 from campari.decam import zeropoint as zpt
 
+EXIT_FAILED, EXIT_MISMATCH = 1, 3
+PRELOAD_RADIUS = 1.45    # degrees: the field of view, a CCD cone, and the rounding of the centre
+PRELOAD_MIN_CCDS = 8     # below this, reading catalogues CCD by CCD is cheaper
 STAGING_VERSION = 1      # raise when the staging algorithm changes: it enters the recipe id
 
 # FITS cards kept in the per-stamp WCS header text.
@@ -54,8 +59,6 @@ DETECT_PARAMS = ("NUMBER", "FLAGS", "X_IMAGE", "Y_IMAGE", "XWIN_IMAGE", "YWIN_IM
                  "FLUXERR_APER", "FLUX_RADIUS", "FWHM_IMAGE", "ELONGATION", "ELLIPTICITY", "FLUX_MAX",
                  "FLUX_AUTO", "FLUXERR_AUTO")
 
-LEDGER_MAX_BYTES = 60000  # HDF5 attributes are limited to 64 KiB
-
 
 class CCDRefused(RuntimeError):
     """A CCD fails a quality rule. Recorded in the ledger; not an error of the pipeline."""
@@ -63,6 +66,23 @@ class CCDRefused(RuntimeError):
     def __init__(self, status, reason):
         super().__init__(reason)
         self.status = status
+
+
+@functools.lru_cache(maxsize=None)
+def package_digest(root):
+    """SHA-256 over the Python and data files of a package directory, by relative path and content.
+
+    The version string of decam_cosmology does not change when its working tree is edited; this does.
+    """
+    root = pathlib.Path(root)
+    files = [p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts
+             and (p.suffix == ".py" or p.relative_to(root).parts[0] == "data")]
+    digest = hashlib.sha256()
+    for path in sorted(files, key=lambda p: p.relative_to(root).as_posix()):
+        content = path.read_bytes()
+        digest.update(f"{path.relative_to(root).as_posix()}\0{len(content)}\0".encode())
+        digest.update(content)
+    return digest.hexdigest()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -83,6 +103,7 @@ class Recipe:
     psf_min_stars: int = 5
     psf_degree2_stars: int = 60
     psf_degree1_stars: int = 20
+    psf_adapt_fwhm_px: float = 7.7    # broader stars: adapted cuts, as the standard FWHM limit (10) would clip them
     detect_thresh: float = 1.5
     detect_minarea: int = 5
     deblend_mincont: float = 0.005
@@ -124,6 +145,7 @@ class Recipe:
         out["excluded_detectors"] = sorted(self.excluded_detectors)
         out.update(
             staging_version=STAGING_VERSION, package=decam_cosmology.__version__,
+            package_digest=package_digest(str(pathlib.Path(decam_cosmology.__file__).parent)),
             calver=calibration_version(cfg), bf=brighter_fatter.BF_ID if cfg.bf_correct else "",
             sky_cp_mask=cfg.sky_cp_mask, dq_table=cfg.dq_bitmask_table, dq_desdm_star=cfg.dq_desdm_star,
             dq_v40=masks.V40_ID if cfg.dq_v40_code6 else "",
@@ -175,6 +197,19 @@ def load_pysex(sfft_root):
             return importlib.import_module("sfft.utils.pyAstroMatic.PYSEx").PY_SEx
     finally:
         sys.dont_write_bytecode = keep
+
+
+@functools.lru_cache(maxsize=None)
+def program_versions(sfft_root):
+    """Identity of the external code behind a shard, stored as shard attributes."""
+    pysex = pathlib.Path(sfft_root) / "sfft/utils/pyAstroMatic/PYSEx.py"
+
+    def version(name):
+        res = subprocess.run([find_executable(name), "-v"], capture_output=True, text=True, timeout=60)
+        return (res.stdout or res.stderr).strip()
+
+    return {"pysex_sha256": hashlib.sha256(pysex.read_bytes()).hexdigest(), "sextractor_version": version("sex"),
+            "psfex_version": version("psfex")}
 
 
 @contextmanager
@@ -289,13 +324,16 @@ def calibrate_pixels(image, stem, ext, detpos, work, config, recipe):
     return np.asarray(pixels, np.float32), sky, mask, fits.getheader(skysub), mask_header, info, skysub
 
 
-def detect_sources(skysub, work, recipe, fwhm, sfft_root):
+def vignette_size(fwhm):
+    """Side of the star cut-outs for PSFEx, with 20 per cent of room over the given FWHM."""
+    return max(55, (int(np.ceil(8 * 1.2 * fwhm)) + 5) | 1) if np.isfinite(fwhm) else 107
+
+
+def detect_sources(skysub, work, recipe, vignette, sfft_root):
     """SExtractor FITS_LDAC catalogue of the sky-subtracted CCD, with vignettes for PSFEx."""
     from astropy.io import fits
     from decam_cosmology.calibration.zeropoint import normalization_aperture
 
-    # Vignettes are cut before the stellar FWHM is known: leave 20 per cent of room over the sky step's value.
-    vignette = max(55, (int(np.ceil(8 * 1.2 * fwhm)) + 5) | 1) if np.isfinite(fwhm) else 107
     _, _, path, _ = load_pysex(sfft_root).PS(
         FITS_obj=str(skysub), SExParam=list(DETECT_PARAMS), GAIN_KEY="GAIN", SATUR_KEY="ESATUR", BACK_TYPE="MANUAL",
         BACK_VALUE=0.0, BACK_SIZE=64, BACK_FILTERSIZE=3, BACKPHOTO_TYPE="GLOBAL",
@@ -310,7 +348,7 @@ def detect_sources(skysub, work, recipe, fwhm, sfft_root):
                  for name in data.names if name != "VIGNET"}
     if not len(table["NUMBER"]):
         raise CCDRefused("no_sources", "no source detected")
-    return path, table, vignette
+    return path, table
 
 
 def load_gaia(ra, dec, radius, mjd, config, recipe, cache):
@@ -325,6 +363,34 @@ def load_gaia(ra, dec, radius, mjd, config, recipe, cache):
                                                    stars["ref_epoch"], cat.mjd_to_julian_year(mjd))
     return pd.DataFrame({"ra": np.asarray(new_ra), "dec": np.asarray(new_dec),
                          "g": stars["phot_g_mean_mag"].to_numpy(float)})
+
+
+def make_catalogue_cache(directory=None):
+    """Catalogue cache sized for preload_catalogues: it holds cones, not whole catalogue partitions.
+
+    The package's default keeps 16 partitions in memory, about 2 GB for a full exposure. With `directory`,
+    cones are also kept on disk and shared by all processes that use the same directory.
+    """
+    from decam_cosmology.calibration.catalogs import CatalogConeCache
+
+    return CatalogConeCache(max_cones=10, max_partitions=0, disk_cache_dir=directory)
+
+
+def preload_catalogues(primary, band, mjd, config, recipe, cache):
+    """Load every catalogue once for the whole field of view; the CCDs then cut their cones from memory.
+
+    The centre is rounded to 0.1 deg so that dithered exposures of one field share the cones on disk.
+    """
+    from astropy import units as u
+    from astropy.coordinates import SkyCoord
+    from decam_cosmology.calibration.catalogs import references
+
+    unit = u.deg if isinstance(primary["RA"], (int, float)) else (u.hourangle, u.deg)
+    centre = SkyCoord(primary["RA"], primary["DEC"], unit=unit)
+    ra, dec = round(centre.ra.deg, 1) % 360.0, round(centre.dec.deg, 1)
+    references(ra, dec, PRELOAD_RADIUS, band, root=config.paths.calibration_root, order=config.reference_order,
+               delve_root=config.paths.delve_dr2_root, cache=cache)
+    load_gaia(ra, dec, PRELOAD_RADIUS, mjd, config, recipe, cache)
 
 
 def register(header, detections, gaia, mask, mask_header, config):
@@ -343,12 +409,13 @@ def register(header, detections, gaia, mask, mask_header, config):
     return sol
 
 
-def pick_psf_stars(table, refs_by_survey, recipe):
+def pick_psf_stars(table, refs_by_survey, recipe, adapted=False):
     """Rows of the detection table on which PSFEx is trained.
 
     Isolated, unflagged, unmasked, round stars matched to any catalogue of the ladder, selected with the
-    package's own matching rule. When the standard cuts leave too few, the package's adapted cuts (S/N tiers,
-    ellipticity and FWHM limits relative to the exposure) are used.
+    package's own matching rule. The package's adapted cuts (S/N tiers, ellipticity and FWHM limits relative to
+    the exposure) replace the standard ones when those leave too few stars, in broad seeing, where their fixed
+    FWHM limit would keep only the sharper stars, and with adapted=True.
 
     Returns (rows, S/N limit, ellipticity limit, FWHM range, adapted).
     """
@@ -367,11 +434,12 @@ def pick_psf_stars(table, refs_by_survey, recipe):
         fwhm = table["FWHM_IMAGE"][rows]
         return rows[(fwhm >= fwhm_range[0]) & (fwhm <= fwhm_range[1])]
 
+    evidence = rc._exposure_evidence(table, refs_by_survey)
     standard = (30.0, 0.3, (2.0, 10.0))
     rows = select(*standard)
-    if len(rows) >= recipe.psf_degree1_stars:
+    if not adapted and len(rows) >= recipe.psf_degree1_stars and not evidence["seeing"] > recipe.psf_adapt_fwhm_px:
         return rows, *standard, False
-    cuts = rc._adapted_cuts(rc._exposure_evidence(table, refs_by_survey))
+    cuts = rc._adapted_cuts(evidence)
     best = None
     for snr in ADAPTED_SNR_TIERS:
         limits = (snr, cuts["max_ellip"], cuts["fwhm_range"])
@@ -384,7 +452,7 @@ def pick_psf_stars(table, refs_by_survey, recipe):
     return best
 
 
-def fit_psf(ldac, table, selection, work, recipe, vignette):
+def fit_psf(ldac, table, selection, work, recipe):
     """Train PSFEx on the selected stars. Returns the model, its path and a summary."""
     from astropy.io import fits
     from decam_cosmology.calibration.psf import PSFExModel, build_psf
@@ -393,8 +461,6 @@ def fit_psf(ldac, table, selection, work, recipe, vignette):
     rows, snr, max_ellip, fwhm_range, _ = selection
     fwhm = float(np.median(table["FWHM_IMAGE"][rows]))
     geometry = psf_geometry(fwhm)
-    if geometry["size"] * geometry["sampling"] > vignette:
-        raise CCDRefused("psf_failed", f"stellar FWHM {fwhm:.1f} px too large for a {vignette} px vignette")
     training = work / "psfstars.ldac"
     with fits.open(ldac, memmap=False) as hdul:
         hdul[2].data = hdul[2].data[rows]
@@ -416,6 +482,26 @@ def fit_psf(ldac, table, selection, work, recipe, vignette):
                                           f"{recipe.psf_grid_size}-cell PSF grid")
     return model, path, {"fwhm": fwhm, "n_psf": accepted, "psf_degree": degree,
                          "psf_chi2": float(header.get("CHI2", np.nan))}
+
+
+def train_psf(skysub, ldac, vignette, table, refs, work, recipe, sfft_root):
+    """Select stars and fit the PSF, going over to the adapted star cuts if PSFEx fails with the standard ones.
+
+    Returns the model, its path, the summary and the star selection.
+    """
+    for adapted in (False, True):
+        selection = pick_psf_stars(table, refs, recipe, adapted)
+        fwhm = float(np.median(table["FWHM_IMAGE"][selection[0]]))
+        if 8 * fwhm + 4 > vignette:      # cut-outs too small for these stars: extract the same catalogue again
+            vignette = vignette_size(fwhm)
+            ldac, _ = detect_sources(skysub, work, recipe, vignette, sfft_root)
+        directory = work / f"cuts{adapted:d}"
+        directory.mkdir()
+        try:
+            return *fit_psf(ldac, table, selection, directory, recipe), selection
+        except CCDRefused:
+            if selection[4]:
+                raise
 
 
 def grid_fits(model, size, mode):
@@ -490,8 +576,9 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
     gain = float(header["GAIN"])
 
     with timer.step("detect"):
-        ldac, table, vignette = detect_sources(skysub, work, recipe, float(sky_info["SKYFWHM"]),
-                                               config.paths.sfft_root)
+        # The stellar FWHM is not known yet; the sky step's estimate is usually close.
+        vignette = vignette_size(float(sky_info["SKYFWHM"]))
+        ldac, table = detect_sources(skysub, work, recipe, vignette, config.paths.sfft_root)
     note["n_det"] = len(table["NUMBER"])
 
     with timer.step("register"):
@@ -522,12 +609,12 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
     for attempt, star_mask in enumerate(attempts):
         last = attempt == len(attempts) - 1
         table["MASKED"] = flag_sources(star_mask, table["XWIN_IMAGE"], table["YWIN_IMAGE"], radius)
+        psf_dir = work / f"psf{attempt}"
+        psf_dir.mkdir()
         try:
             with timer.step("psf"):
-                selection = pick_psf_stars(table, refs, recipe)
-                psf_dir = work / f"psf{attempt}"
-                psf_dir.mkdir()
-                model, psf_path, summary = fit_psf(ldac, table, selection, psf_dir, recipe, vignette)
+                model, psf_path, summary, selection = train_psf(skysub, ldac, vignette, table, refs, psf_dir, recipe,
+                                                                config.paths.sfft_root)
         except CCDRefused:
             if last:
                 raise
@@ -633,15 +720,19 @@ def empty_stampset(recipe):
                            np.zeros((0, m, m)), [])
 
 
-def _ledger_json(ledger):
-    """Ledger without its bulkiest optional entries when it would not fit in an HDF5 attribute."""
-    ledger = json.loads(json.dumps(ledger, default=float))
-    for key in ("seconds", "sky_id", "psf_chi2", "ast_scatter"):
-        if len(json.dumps(ledger)) <= LEDGER_MAX_BYTES:
-            break
-        for entry in ledger["ccds"].values():
-            entry.pop(key, None)
-    return ledger
+def shard_recipe(path):
+    """Recipe id of an existing shard, or None when there is no readable shard at `path`."""
+    import h5py
+
+    try:
+        with h5py.File(path, "r") as f:
+            if f.attrs.get("schema") != bundle.SCHEMA or f.attrs.get("kind") != "shard":
+                return None
+            if not all(name in f for name in ("epochs", "image", "mask", "psf_grid", "wcs")):
+                return None
+            return str(f.attrs["recipe"])
+    except (OSError, KeyError, RuntimeError):
+        return None
 
 
 def stage_exposure(exposure, targets, out_path, recipe=None, **options):
@@ -657,6 +748,7 @@ def stage_exposure(exposure, targets, out_path, recipe=None, **options):
     tmpdir : node-local scratch space, default $TMPDIR or /tmp
     star_table_path : also write the calibration-star residuals of all CCDs to this parquet file
     cache : decam_cosmology CatalogConeCache to share between exposures
+    progress : called as progress(detpos, ledger entry) when a CCD is finished
 
     Returns the ledger. CCDs that fail a quality rule are recorded there and left out of the shard. Any other
     failure raises, and no shard is written.
@@ -670,14 +762,13 @@ def stage_exposure(exposure, targets, out_path, recipe=None, **options):
 
 
 def _stage_exposure(exposure, targets, out_path, recipe=None, *, detectors=None, tmpdir=None, star_table_path=None,
-                    cache=None):
-    from decam_cosmology.calibration.catalogs import CatalogConeCache
+                    cache=None, progress=None):
     from decam_cosmology.calibration.passbands import parse_band
     from decam_cosmology.pixels.brighter_fatter import clear_dq_cache
 
     recipe = recipe or Recipe()
     config = recipe.config()
-    cache = cache or CatalogConeCache()
+    cache = cache or make_catalogue_cache()
     if isinstance(exposure, (int, np.integer)):
         table, missing = tg.resolve_exposures([exposure])
         if missing:
@@ -696,9 +787,13 @@ def _stage_exposure(exposure, targets, out_path, recipe=None, *, detectors=None,
             raise ValueError(f"{exposure['image_path']} is exposure {expnum}, not {exposure['expnum']}")
         for _, detpos, _, n in excluded:
             ledger["ccds"][detpos] = {"status": "excluded_detector", "n_targets": n}
+        if detectors is not None:
+            ccds = [c for c in ccds if c[1] in detectors]
+        if len(ccds) >= PRELOAD_MIN_CCDS:
+            t1 = time.perf_counter()
+            preload_catalogues(primary, band, float(primary["MJD-OBS"]), config, recipe, cache)
+            ledger["preload_seconds"] = round(time.perf_counter() - t1, 1)
         for ext, detpos, ccdnum, n in ccds:
-            if detectors is not None and detpos not in detectors:
-                continue
             note, timer = {"status": "ok", "n_targets": n}, Timer()
             ledger["ccds"][detpos] = note
             ccd_work = work / detpos
@@ -710,9 +805,15 @@ def _stage_exposure(exposure, targets, out_path, recipe=None, *, detectors=None,
                 star_tables.append(stars)
             except CCDRefused as exc:
                 note.update(status=exc.status, reason=str(exc)[:300])
+            except Exception:
+                note["status"] = "error"
+                raise
             finally:
                 note["seconds"] = dict(timer)
+                clear_dq_cache()       # its open file keeps every mask it has read, 30 MB per CCD
                 shutil.rmtree(ccd_work, ignore_errors=True)
+                if progress is not None and sys.exc_info()[0] not in (SystemExit, KeyboardInterrupt):
+                    progress(detpos, note)
         ledger["seconds"] = round(time.perf_counter() - t0, 1)
         parts = [p for p in parts if len(p)]
         stamps = bundle.StampSet.concatenate(parts) if parts else empty_stampset(recipe)
@@ -722,15 +823,40 @@ def _stage_exposure(exposure, targets, out_path, recipe=None, *, detectors=None,
                 path = pathlib.Path(star_table_path)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-                pd.concat(filled, ignore_index=True).assign(expnum=expnum, band=band).to_parquet(tmp, index=False)
-                os.replace(tmp, path)
+                try:
+                    pd.concat(filled, ignore_index=True).assign(expnum=expnum, band=band).to_parquet(tmp, index=False)
+                    os.replace(tmp, path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+        # The fit stage checks its own PSF mode, fit radius and mask rule against these attributes.
         bundle.write_stampset(out_path, stamps, "shard", expnum=expnum, band=band, recipe=recipe.id,
-                              ledger=_ledger_json(ledger))
+                              stamp_mode=recipe.stamp_mode, r_fit=float(recipe.r_fit),
+                              ignored_dq_codes=list(zpt.IGNORED_CODES),
+                              ledger=json.loads(json.dumps(ledger, default=float)),
+                              **program_versions(str(config.paths.sfft_root)))
     finally:
         tempfile.tempdir = old_tempdir
         clear_dq_cache()
         shutil.rmtree(work, ignore_errors=True)
     return ledger
+
+
+@contextmanager
+def clean_exit_on_sigterm():
+    """Turn SIGTERM (sent by SLURM at the time limit) into SystemExit, so that temporary files are removed.
+
+    Python acts on the signal when the running external program or numpy call returns, a few seconds at most.
+    """
+    def stop(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # do not interrupt the clean-up
+        print("SIGTERM: stopping, unfinished exposure discarded", file=sys.stderr, flush=True)
+        raise SystemExit(128 + signum)
+
+    before = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, before)
 
 
 def main(argv=None):
@@ -739,9 +865,13 @@ def main(argv=None):
     parser.add_argument("--targets", required=True, help="target list (CSV)")
     parser.add_argument("--out-dir", required=True, help="directory for shard_<expnum>.h5")
     parser.add_argument("--expnum", type=int, nargs="+", help="only these exposures of the list")
+    parser.add_argument("--catalogue-cache", help="directory where processes share the reference-catalogue cones")
+    parser.add_argument("--detectors", nargs="+", metavar="CCD", help="only these CCDs, e.g. N10 S20 (for tests)")
     parser.add_argument("--recipe", help="YAML file overriding Recipe fields")
     parser.add_argument("--tmpdir", help="node-local scratch space (default $TMPDIR or /tmp)")
-    parser.add_argument("--overwrite", action="store_true", help="redo exposures whose shard exists")
+    parser.add_argument("--overwrite", action="store_true", help="redo every exposure whose shard exists")
+    parser.add_argument("--restage-mismatched", action="store_true",
+                        help="redo exposures whose shard was staged with another recipe")
     args = parser.parse_args(argv)
 
     recipe = Recipe.from_yaml(args.recipe) if args.recipe else Recipe()
@@ -753,17 +883,45 @@ def main(argv=None):
             parser.error(f"not in {args.exposures}: {unknown}")
         exposures = exposures[exposures["expnum"].isin(args.expnum)]
     out_dir = pathlib.Path(args.out_dir)
+    with clean_exit_on_sigterm():
+        return run(exposures, targets, out_dir, recipe, args)
+
+
+def run(exposures, targets, out_dir, recipe, args):
+    """Stage every exposure of a table; returns the exit code of the command line.
+
+    0: every exposure has a shard of this recipe. EXIT_FAILED: at least one exposure failed.
+    EXIT_MISMATCH: none failed, but shards of another recipe were found and left alone.
+    """
+    def progress(detpos, note):
+        seconds = sum(note["seconds"].values())
+        print(f"  {detpos:<4} {note['status']:<18} {seconds:6.1f} s {note.get('n_stamps', 0):5d} stamps"
+              f"{'  ' + note['reason'] if 'reason' in note else ''}", flush=True)
+
     print(f"recipe {recipe.id}: {len(exposures)} exposures, {len(targets)} targets", flush=True)
 
-    failed = []
+    cache = make_catalogue_cache(args.catalogue_cache)
+    failed, mismatched = [], []
     for _, exposure in exposures.iterrows():
         expnum = int(exposure["expnum"])
         shard = out_dir / f"shard_{expnum}.h5"
         if shard.exists() and not args.overwrite:
-            print(f"{expnum}: shard exists, skipped", flush=True)
-            continue
+            found = shard_recipe(shard)
+            if found == recipe.id:
+                print(f"{expnum}: shard exists, skipped", flush=True)
+                continue
+            if found is None:
+                print(f"{expnum}: existing shard is unreadable, staging again", flush=True)
+            elif args.restage_mismatched:
+                print(f"{expnum}: shard of recipe {found}, staging again", flush=True)
+            else:
+                mismatched.append(expnum)
+                print(f"{expnum}: RECIPE MISMATCH, shard of recipe {found} left alone", flush=True)
+                continue
+        print(f"{expnum}: started", flush=True)
         try:
-            ledger = stage_exposure(exposure, targets, shard, recipe, tmpdir=args.tmpdir,
+            ledger = stage_exposure(exposure, targets, shard, recipe, tmpdir=args.tmpdir, detectors=args.detectors,
+                                    progress=progress, cache=cache,
                                     star_table_path=out_dir / "zpstars" / f"zpstars_{expnum}.parquet")
         except Exception:
             failed.append(expnum)
@@ -775,7 +933,10 @@ def main(argv=None):
         print(f"{expnum}: {n_ok}/{len(ccds)} CCDs, {n_stamps} stamps, {ledger['seconds']:.0f} s", flush=True)
     if failed:
         print(f"{len(failed)} exposures failed: {failed}", file=sys.stderr)
-    return 1 if failed else 0
+    if mismatched:
+        print(f"{len(mismatched)} shards of another recipe (use --restage-mismatched to redo them): {mismatched}",
+              file=sys.stderr)
+    return EXIT_FAILED if failed else EXIT_MISMATCH if mismatched else 0
 
 
 if __name__ == "__main__":

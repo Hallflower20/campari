@@ -1,4 +1,8 @@
 import json
+import signal
+import subprocess
+import sys
+import time
 import types
 
 import numpy as np
@@ -34,6 +38,31 @@ def test_recipe_ignores_pipeline_environment_variables(monkeypatch):
     monkeypatch.setenv("FPSF_PHOT_STAMP", "clip")
     monkeypatch.setenv("CAL_REFERENCE_ORDER", "delve-ps1")
     assert staging.Recipe().id == before
+
+
+def test_package_digest_follows_code_and_data(tmp_path):
+    def build(name, code="x = 1", data="{}", extra=()):
+        root = tmp_path / name
+        (root / "data").mkdir(parents=True)
+        (root / "__pycache__").mkdir()
+        (root / "a.py").write_text(code)
+        (root / "data" / "t.json").write_text(data)
+        for path in extra:
+            (root / path).write_text("noise")
+        return staging.package_digest(str(root))
+
+    base = build("p0")
+    assert build("p1") == base
+    assert build("p2", extra=["__pycache__/a.pyc", "notes.txt"]) == base
+    assert len({base, build("p3", code="x = 2"), build("p4", data="[]"), build("p5", extra=["b.py"])}) == 4
+
+
+def test_recipe_id_follows_the_package_state(monkeypatch):
+    before = staging.Recipe()
+    assert len(before.describe()["package_digest"]) == 64
+    old = before.id
+    monkeypatch.setattr(staging, "package_digest", lambda root: "edited")
+    assert staging.Recipe().id != old
 
 
 def test_recipe_from_yaml(tmp_path):
@@ -100,6 +129,54 @@ def test_link_exposure_pairs_image_and_mask(tmp_path):
     assert dq_path_of(image) is not None
     with pytest.raises(FileNotFoundError):
         staging.link_exposure(im, tmp_path / "none", tmp_path / "w2")
+
+
+@pytest.mark.parametrize("ra,dec", [("02:51:16.50", "-00:00:02.7"), (42.81875, -0.00075)])
+def test_catalogues_are_preloaded_around_a_rounded_centre(monkeypatch, ra, dec):
+    from decam_cosmology.calibration import catalogs
+
+    asked = []
+    monkeypatch.setattr(catalogs, "references", lambda *args, **kwargs: asked.append(args))
+    monkeypatch.setattr(staging, "load_gaia", lambda *args: asked.append(args))
+    recipe = staging.Recipe()
+    staging.preload_catalogues({"RA": ra, "DEC": dec}, "r", MJD, recipe.config(), recipe, None)
+    assert [a[:3] for a in asked] == [(42.8, 0.0, staging.PRELOAD_RADIUS)] * 2
+
+
+def star_catalogue(fwhm, n=80):
+    """Detections of n isolated, bright stars of the given FWHM, and the matching standards."""
+    rng = np.random.default_rng(1)
+    x, y = 100.0 * (np.arange(n) % 10) + 50, 100.0 * (np.arange(n) // 10) + 50
+    ra, dec = 42.0 + x * 7.3e-5, y * 7.3e-5
+    table = {"X_IMAGE": x, "Y_IMAGE": y, "XWIN_WORLD": ra, "YWIN_WORLD": dec, "FLAGS": np.zeros(n, int),
+             "MASKED": np.zeros(n, bool), "SNR_WIN": np.full(n, 100.0), "ELLIPTICITY": np.full(n, 0.05),
+             "FWHM_IMAGE": fwhm * rng.normal(1, 0.05, n)}
+    return table, {"DES_Y6": pd.DataFrame({"ra": ra, "dec": dec, "mag": 18.0})}
+
+
+@pytest.mark.parametrize("fwhm,adapted", [(4.5, False), (7.4, False), (9.7, True), (12.0, True)])
+def test_psf_stars_in_broad_seeing_are_not_clipped(fwhm, adapted):
+    rows, _, _, limits, used_adapted = staging.pick_psf_stars(*star_catalogue(fwhm), staging.Recipe())
+    assert used_adapted == adapted and len(rows) == 80 and limits[1] > 1.2 * fwhm
+
+
+def test_psf_training_falls_back_to_adapted_cuts(monkeypatch, tmp_path):
+    table, refs = star_catalogue(4.5)
+    tried, vignettes = [], []
+
+    def fit(ldac, table, selection, work, recipe):
+        tried.append(selection[4])
+        if not selection[4]:
+            raise staging.CCDRefused("psf_failed", "no star accepted")
+        return "model", "path", {}
+
+    monkeypatch.setattr(staging, "fit_psf", fit)
+    monkeypatch.setattr(staging, "detect_sources", lambda *args: vignettes.append(args[3]) or ("new", None))
+    model, _, _, selection = staging.train_psf("im", "ldac", 55, table, refs, tmp_path, staging.Recipe(), "sfft")
+    assert tried == [False, True] and model == "model" and selection[4] and not vignettes
+    (tmp_path / "b").mkdir()
+    staging.train_psf("im", "ldac", 55, star_catalogue(9.0)[0], refs, tmp_path / "b", staging.Recipe(), "sfft")
+    assert len(vignettes) == 1 and vignettes[0] >= 76        # small cut-outs are made again
 
 
 def test_pysex_loads_without_the_sfft_package():
@@ -209,6 +286,10 @@ def test_stage_exposure(exposure, catalogues, tmp_path):
     shard = bundle.read_stampset(tmp_path / "shard_463867.h5")
     assert shard.attrs["kind"] == "shard" and shard.attrs["recipe"] == staging.Recipe().id
     assert json.loads(shard.attrs["ledger"])["ccds"]["N10"]["sky_mesh"] == ledger["ccds"]["N10"]["sky_mesh"]
+    assert "2." in shard.attrs["sextractor_version"] and "PSFEx" in shard.attrs["psfex_version"]
+    assert len(shard.attrs["pysex_sha256"]) == 64
+    assert shard.attrs["stamp_mode"] == "trunc2.5" and shard.attrs["r_fit"] == 13.0
+    assert json.loads(shard.attrs["ignored_dq_codes"]) == list(zpt.IGNORED_CODES)
     ep = shard.epochs
     assert set(ep["detpos"]) == {b"N10"} and set(ep["expnum"]) == {463867} and set(ep["band"]) == {b"r"}
     assert (ep["night"] == int(np.floor(MJD - 0.5))).all() and (ep["plver"] == b"V3.9.2").all()
@@ -244,6 +325,8 @@ def test_stage_exposure(exposure, catalogues, tmp_path):
     names = {n: (0.0, 0.0) for n in exposure["targets"]["name"]}
     written = bundle.merge_shards([tmp_path / "shard_463867.h5"], tmp_path / "bundles", names)
     assert len(written) == len(shard)
+    merged = bundle.read_stampset(written["00000"]).attrs
+    assert merged["stamp_mode"] == "trunc2.5" and merged["recipe"] == staging.Recipe().id
 
 
 def test_zeropoint_failure_keeps_the_stamps(exposure, catalogues, tmp_path, monkeypatch):
@@ -266,27 +349,87 @@ def test_exposure_without_usable_ccd_gives_an_empty_shard(exposure, catalogues, 
     assert bundle.merge_shards([tmp_path / "s.h5"], tmp_path / "b", {"00000": (0, 0)}) == {}
 
 
-def test_command_line_skips_and_reports(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def command_line(tmp_path, monkeypatch):
+    """The command line on three exposures, with a stand-in for the staging itself; exposure 3 always fails."""
     tg.write_targets(tmp_path / "t.csv", target_table([42.6], [-0.25]))
     tg.write_exposures(tmp_path / "e.csv", pd.DataFrame({
         "expnum": [1, 2, 3], "band": "r", "caldat": "2015-08-14", "propid": "p", "field": "S1", "image_path": "i",
         "dq_path": "d"}))
     done = []
 
-    def fake(exposure, targets, out_path, recipe, **kwargs):
+    def fake(exposure, targets, out_path, recipe, progress=None, **kwargs):
         if exposure["expnum"] == 3:
             raise OSError("disk")
         done.append(int(exposure["expnum"]))
-        return {"ccds": {"N10": {"status": "mask_refused"}}, "seconds": 1.0}
+        note = {"status": "mask_refused", "reason": "cp_mask: x", "seconds": {"pixels": 2.0}}
+        progress("N10", note)
+        write_empty_shard(out_path, recipe.id)
+        return {"ccds": {"N10": note}, "seconds": 1.0}
+
+    def run(*extra):
+        done.clear()
+        code = staging.main(["--exposures", str(tmp_path / "e.csv"), "--targets", str(tmp_path / "t.csv"),
+                             "--out-dir", str(tmp_path / "out"), *extra])
+        return code, list(done)
 
     monkeypatch.setattr(staging, "stage_exposure", fake)
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "shard_1.h5").write_text("")
-    args = ["--exposures", str(tmp_path / "e.csv"), "--targets", str(tmp_path / "t.csv"), "--out-dir", str(out)]
-    assert staging.main([*args, "--expnum", "1", "2"]) == 0
-    assert done == [2]
-    assert staging.main([*args, "--expnum", "1", "--overwrite"]) == 0
-    assert done == [2, 1]
-    assert staging.main(args) == 1
+    return run
+
+
+def write_empty_shard(path, recipe):
+    bundle.write_stampset(path, staging.empty_stampset(staging.Recipe()), "shard", recipe=recipe)
+
+
+def test_command_line_skips_and_reports(command_line, capsys):
+    assert command_line("--expnum", "1") == (0, [1])
+    assert "N10  mask_refused" in capsys.readouterr().out
+    assert command_line("--expnum", "1", "2") == (0, [2])
+    assert command_line("--expnum", "1", "--overwrite") == (0, [1])
+    assert command_line() == (staging.EXIT_FAILED, [])
     assert "3: FAILED" in capsys.readouterr().err
+
+
+def test_shards_of_another_recipe_are_not_replaced_silently(command_line, tmp_path, capsys):
+    shard = tmp_path / "out" / "shard_1.h5"
+    write_empty_shard(shard, "OTHER")
+    assert command_line("--expnum", "1", "2") == (staging.EXIT_MISMATCH, [2])
+    assert "1: RECIPE MISMATCH" in capsys.readouterr().out
+    assert staging.shard_recipe(shard) == "OTHER"
+    assert command_line() == (staging.EXIT_FAILED, [])       # a failure outranks a mismatch
+    assert command_line("--expnum", "1", "2", "--restage-mismatched") == (0, [1])
+    assert staging.shard_recipe(shard) == staging.Recipe().id
+
+
+@pytest.mark.parametrize("damage", ["empty", "text", "truncated"])
+def test_unreadable_shards_are_replaced(command_line, tmp_path, damage):
+    shard = tmp_path / "out" / "shard_1.h5"
+    write_empty_shard(shard, staging.Recipe().id)
+    content = {"empty": b"", "text": b"not hdf5", "truncated": shard.read_bytes()[:-500]}[damage]
+    shard.write_bytes(content)
+    assert staging.shard_recipe(shard) is None
+    assert command_line("--expnum", "1") == (0, [1])
+    assert staging.shard_recipe(shard) == staging.Recipe().id
+
+
+def test_sigterm_leaves_nothing_behind(exposure, tmp_path):
+    """Kill the command line in the middle of a CCD, as SLURM does at the time limit."""
+    tg.write_targets(tmp_path / "t.csv", exposure["targets"])
+    tg.write_exposures(tmp_path / "e.csv", pd.DataFrame([{
+        "expnum": 463867, "band": "r", "caldat": "2015-08-14", "propid": "p", "field": "S1",
+        "image_path": exposure["image_path"], "dq_path": exposure["dq_path"]}]))
+    scratch, out = tmp_path / "scratch", tmp_path / "out"
+    scratch.mkdir()
+    proc = subprocess.Popen(
+        [sys.executable, "-s", "-m", "campari.decam.staging", "--exposures", str(tmp_path / "e.csv"), "--targets",
+         str(tmp_path / "t.csv"), "--out-dir", str(out), "--tmpdir", str(scratch)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 120
+    while not list(scratch.glob("smpstage_*/N10")) and proc.poll() is None and time.time() < deadline:
+        time.sleep(0.02)
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 128 + signal.SIGTERM, err
+    assert "SIGTERM" in err
+    assert not list(scratch.iterdir())
+    assert not out.exists() or not [p for p in out.rglob("*") if p.is_file()]

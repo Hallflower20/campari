@@ -72,6 +72,13 @@ def test_resolver(tmp_path):
     pd.testing.assert_frame_equal(tg.read_exposures(tmp_path / "e.csv"), table)
 
 
+def test_exposure_list_may_carry_extra_columns(tmp_path):
+    row = {"expnum": 1, "band": "r", "caldat": "2015-08-14", "propid": "p", "field": "S1", "image_path": "i",
+           "dq_path": "d", "exptime": 150.0, "default_use": True}
+    pd.DataFrame([row]).to_csv(tmp_path / "e.csv", index=False)
+    assert list(tg.read_exposures(tmp_path / "e.csv")["expnum"]) == [1]
+
+
 def test_field_names():
     assert tg.field_from_object("DES supernova hex SN-S1 tiling 20") == "S1"
     assert tg.field_from_object("C26202/HST") == ""
