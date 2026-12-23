@@ -6,6 +6,8 @@
 # Output of copy i goes to slurm-<jobname>-interactive-<time>-node<i>.out in the logs directory of the script's
 # "#SBATCH --output". Exit status: 0 only if every copy exited 0.
 # The interactive queue allows 4 hours and 4 nodes per job, and two jobs per user.
+# Two jobs can share one list: with RIN_SLICES=<n> and RIN_FIRST=<k> in the environment the copies are slices
+# k, k+1, ... of n (e.g. RIN_SLICES=8 RIN_FIRST=0 for one job of 4 nodes and RIN_SLICES=8 RIN_FIRST=4 for the other).
 set -u
 [ $# -ge 2 ] && [ $# -le 3 ] && [ -f "$1" ] || { echo "usage: $0 <script.sbatch> <nodes> [minutes]" >&2; exit 2; }
 script=$(readlink -f "$1")
@@ -22,7 +24,10 @@ mkdir -p "$logs" || exit 2
 stamp=$(date +%Y%m%dT%H%M%S)
 base=$logs/slurm-$name-interactive-$stamp
 echo "$base-node<i>.out"
-export RIN_SCRIPT=$script RIN_NODES=$nodes RIN_BASE=$base
+RIN_SLICES=${RIN_SLICES:-$nodes} RIN_FIRST=${RIN_FIRST:-0}
+[[ $RIN_SLICES =~ ^[0-9]+$ ]] && [[ $RIN_FIRST =~ ^[0-9]+$ ]] && [ $((RIN_FIRST + nodes)) -le "$RIN_SLICES" ] ||
+    { echo "RIN_FIRST + nodes must not exceed RIN_SLICES" >&2; exit 2; }
+export RIN_SCRIPT=$script RIN_NODES=$nodes RIN_BASE=$base RIN_SLICES RIN_FIRST
 salloc --account=dessn --constraint=cpu --qos=interactive --nodes="$nodes" --time="$minutes" --job-name="$name-int" \
     bash -c '
         # Each copy is pinned to a named node. (--relative did not place steps on distinct nodes: in the first
@@ -30,8 +35,9 @@ salloc --account=dessn --constraint=cpu --qos=interactive --nodes="$nodes" --tim
         mapfile -t hosts < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
         pids=()
         for ((i = 0; i < RIN_NODES; i++)); do
-            SLICE=$i/$RIN_NODES NODE_INDEX=$i srun --nodes=1 --ntasks=1 --cpus-per-task=256 --nodelist="${hosts[$i]}" \
-                --export=ALL bash "$RIN_SCRIPT" < /dev/null > "$RIN_BASE-node$i.out" 2>&1 &
+            k=$((RIN_FIRST + i))
+            SLICE=$k/$RIN_SLICES NODE_INDEX=$k srun --nodes=1 --ntasks=1 --cpus-per-task=256 --nodelist="${hosts[$i]}" \
+                --export=ALL bash "$RIN_SCRIPT" < /dev/null > "$RIN_BASE-node$k.out" 2>&1 &
             pids+=($!)
         done
         rc=0
