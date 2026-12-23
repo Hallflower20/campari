@@ -8,6 +8,22 @@ echo "shards: $(ls "$SHARDS" | grep -c '^shard_.*\.h5$') of $(($(wc -l < "$EXPOS
 "${PYTHON[@]}" -m campari.decam.bundle index --shards "$SHARDS" --out "$INDEX" 2>&1 | tee "$logdir/index.log"
 [ "${PIPESTATUS[0]}" = 0 ] || { echo "index failed" >&2; exit 1; }
 
+# One file for the fit, so that its processes do not each open every truth table. Every fake with a stamp in an
+# exposure has a row there, so no exposure that matters is missing from the joined table.
+if compgen -G "$SHARDS/fakes/faketruth_*.parquet" > /dev/null; then
+    "${PYTHON[@]}" - "$SHARDS/fakes" "$TRUTH" <<'EOF' || { echo "joining the fake truth failed" >&2; exit 1; }
+import os, pathlib, sys
+import pandas as pd
+files = sorted(pathlib.Path(sys.argv[1]).glob("faketruth_*.parquet"))
+table = pd.concat([pd.read_parquet(f, columns=["name", "expnum", "ccdnum", "status"]) for f in files], ignore_index=True)
+table.attrs = {}
+tmp = f"{sys.argv[2]}.tmp.{os.getpid()}"
+table.to_parquet(tmp, index=False)
+os.replace(tmp, sys.argv[2])
+print(f"fake truth: {len(table)} rows of {len(files)} exposures in {sys.argv[2]}")
+EOF
+fi
+
 echo "merge: $MERGE_PROCS slices in parallel, logs in $logdir  $(date -Is)"
 pids=()
 for ((i = 0; i < MERGE_PROCS; i++)); do

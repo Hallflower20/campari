@@ -14,6 +14,7 @@
 # submit it again to continue (finished exposures are skipped). 180 processes on one node
 # (0.5 node-hours at most per job). The shards hold only those 12 CCDs, so they go to a separate smoke area and
 # never count toward the pilot. To start over after a change of staging recipe, empty that area's shards first.
+CAMPARI_SNAPSHOT_NAME=campari-1167747a
 source /global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/pilot_s1_c3/stage_env.sh
 EXPOSURES=$PILOT/exposures_smoke.csv
 TARGETS=$PILOT/targets_real.csv    # no fakes until the injection hook is wired into staging

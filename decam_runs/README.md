@@ -13,14 +13,19 @@ The pilot (DES S1 + C3, 4,201 exposures) lives in `pilot_s1_c3/`.
 
 ## Run
 
-    P=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/pilot_s1_c3
-    sbatch $P/stage_smoke.sbatch      # debug, 1 node, test of the chain (below)
-    sbatch $P/stage_pilot.sbatch      # regular, 8 one-node array tasks, 5 h
+    R=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs; P=$R/pilot_s1_c3
+    $R/run_interactive.sh $P/stage_smoke.sbatch 60    # now, on an interactive node
+    sbatch $P/stage_pilot.sbatch                      # regular, 8 one-node array tasks, 5 h
+
+`run_interactive.sh <script> [minutes]` runs a one-node job script in the foreground through `salloc -q interactive`
+(1 to 240 minutes, default 60), writes `slurm-<jobname>-interactive-<time>.out` to the script's log directory,
+prints that path first and returns the script's exit status. Job arrays (the pilot stage and fit) need `sbatch`.
+Each job script names the campari snapshot it runs (`CAMPARI_SNAPSHOT_NAME`).
 
 ## Smoke job
 
 `stage_smoke.sbatch` (debug QoS, one node, 30 minutes) tests the driver-to-staging chain, per-CCD speed, memory
-and the file systems with 150 concurrent processes, on only 12 CCDs per exposure
+and the file systems with 180 concurrent processes, on only 12 CCDs per exposure
 (N4 N11 N9 N23 N7 N29 S4 S10 S12 S21 S1 S31). Its exposure list, `pilot_s1_c3/exposures_smoke.csv`, starts with
 101 exposures spread over both fields, all four bands and all five seasons, followed by every remaining S1
 exposure. One job does not finish the list: submit the script again to continue, and after a few jobs the targets
@@ -30,20 +35,27 @@ failure counts, min/median/max seconds per exposure, and a `MEMORY` line. Per-CC
 `ledger` attribute. The log directory must exist before submission. After a change of staging recipe, empty
 `smoke/shards` before running again.
 
-## Resume
+## Which shards count as done, and resume
 
-Submit the same script again: exposures with a shard are skipped. An exposure that failed is retried by the next
-job, three times at most (`--retry-failed` overrides). After a hard node failure, claims are taken over once they
-are 15 minutes old. Shards are skipped by existence only: after a change of the staging recipe, use a new output
-directory.
+Submit the same script again. A shard is done if every attribute it records (recipe, fake plan, target list, CCD
+selection) matches the run's; attributes that older code did not write are not compared, and the tally says how
+many shards were accepted that way. A shard that differs is a **mismatch**: listed in the `TALLY whole list` lines,
+left alone, exit status 3. `DRIVER_ARGS=--restage-mismatched` replaces such shards. Unreadable shards, and shards
+of a fake run that lack their truth table, are staged again. Snapshots older than commit 594a3f5 (such as the
+smoke run's 1167747a) have no identity and count any existing shard as done.
+
+A failed exposure is retried by the next job, three times at most (`--retry-failed` overrides), and again from
+zero under another code snapshot. After a hard node failure, claims are taken over once they are 15 minutes old.
+A recipe id other than `EXPECTED_RECIPE` in `stage_env.sh` stops the driver (exit 4).
 
 ## Progress
 
     R=/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/pilot_s1_c3; echo "shards $(ls $R/shards | grep -c '^shard_')/4201  failed $(ls $R/logs/failed 2>/dev/null | wc -l)  in flight $(ls $R/logs/claims 2>/dev/null | wc -l)"
 
-Dry run of one array task's share (writes nothing):
+Dry run of a stage job on a login node (reads the shards, writes nothing; the report after it is of no interest):
 
-    E=/global/cfs/cdirs/desicollab/users/xhall/envs/campari-decam; $E/bin/python -s $P/../run_staging.py --exposures $P/exposures_default.csv --targets $P/targets_all.csv --out-dir /tmp/none --log-dir /tmp/none --slice 0/8 --dry-run
+    DRIVER_ARGS=--dry-run bash $P/stage_smoke_fakes.sbatch
+    SLURM_ARRAY_TASK_ID=0 DRIVER_ARGS=--dry-run bash $P/stage_pilot.sbatch
 
 # After staging: merge and fit
 
@@ -53,16 +65,20 @@ incomplete set of shards works, but its bundles are rebuilt when more shards arr
 | Area | Stage | Merge | Fit | Directory under `.../smp/pilot_s1_c3/` |
 |---|---|---|---|---|
 | smoke (real targets, 12 CCDs) | `stage_smoke.sbatch` | `merge_smoke.sbatch` | `fit_smoke.sbatch` | `smoke/` |
+| smoke_fakes (same exposures and CCDs, with fakes) | `stage_smoke_fakes.sbatch` | `merge_smoke_fakes.sbatch` | `fit_smoke_fakes.sbatch` | `smoke_fakes/` |
 | pilot (all targets and fakes) | `stage_pilot.sbatch` | `merge_pilot.sbatch` | `fit_pilot.sbatch` | (top) |
 
 Each area holds `shards/`, `index.npz`, `bundles/<name>.h5`, `fits/` (one set of files per target and band,
 `summary.csv`) and `logs/` (`slurm-*.out`, `merge_<job>/`, `fit_<job>_<task>/`).
 
-    P=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/pilot_s1_c3
-    $P/../make_snapshot.sh                  # prints .../pkg_snapshots/campari-<sha8>
-    # set CAMPARI_SNAPSHOT_NAME=campari-<sha8> in merge_*.sbatch and fit_*.sbatch
-    sbatch $P/merge_smoke.sbatch            # debug, 1 node
-    sbatch $P/fit_smoke.sbatch              # debug, 1 node
+    R=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs; P=$R/pilot_s1_c3
+    $R/run_interactive.sh $P/stage_smoke_fakes.sbatch 150
+    $R/run_interactive.sh $P/merge_smoke_fakes.sbatch 30
+    $R/run_interactive.sh $P/fit_smoke_fakes.sbatch 90
+
+    $R/make_snapshot.sh                     # for new code: prints .../pkg_snapshots/campari-<sha8>
+    # then set CAMPARI_SNAPSHOT_NAME=campari-<sha8> in the job scripts
+    sbatch $P/stage_pilot.sbatch            # regular, 8 one-node array tasks, 5 h
     sbatch $P/merge_pilot.sbatch            # regular, 1 node, 4 h
     sbatch $P/fit_pilot.sbatch              # regular, 4 one-node array tasks, 6 h
 
@@ -75,8 +91,9 @@ Merge and fit import campari from a read-only `git archive` of one commit, never
 
 ## Needed by the fit
 
-`pilot_s1_c3/windows_real.csv`, for the pilot also `pilot_s1_c3/fakes/windows_fake.csv` and the truth tables
-`shards/fakes/faketruth_*.parquet` written by staging with fake injection. Without truth tables the pilot fit stops;
+`pilot_s1_c3/windows_real.csv`, for the pilot and smoke_fakes also `pilot_s1_c3/fakes/windows_fake.csv` and the truth tables
+`shards/fakes/faketruth_*.parquet` written by staging with fake injection (`FAKE_PLAN`); the merge joins them into
+`faketruth.parquet`, which the fit reads if it is newer than the directory. Without truth tables these fits stop;
 `FIT_SKIP_FAKES=1` fits the real targets only. Bundles whose target has no window are not fitted (the job prints
 both counts). The config is the packaged `decam_config.yaml` of the snapshot; an output directory holds one config.
 

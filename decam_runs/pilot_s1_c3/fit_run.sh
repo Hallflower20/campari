@@ -22,7 +22,10 @@ echo "bundles $(wc -l < "$logdir/bundles.txt"), with a window $(wc -l < "$logdir
 truth_args=()
 if grep -q '^FAKE_' "$logdir/names.txt"; then
     if compgen -G "$SHARDS/fakes/faketruth_*.parquet" > /dev/null; then
-        truth_args=(--fake-truth "$SHARDS/fakes")
+        # The joined file, unless shards were added after it was written.
+        if [ "$TRUTH" -nt "$SHARDS/fakes" ]; then truth_args=(--fake-truth "$TRUTH")
+        else truth_args=(--fake-truth "$SHARDS/fakes"); fi
+        echo "fake truth: ${truth_args[1]}"
     elif [ "${FIT_SKIP_FAKES:-0}" = 1 ]; then
         sed -i '/^FAKE_/d' "$logdir/names.txt"
         echo "no fake truth: fake targets left out"

@@ -1,6 +1,6 @@
 # Shared by the merge and fit jobs. Source, do not execute. Set before sourcing:
 #   CAMPARI_SNAPSHOT_NAME  campari-<sha8>, made by decam_runs/make_snapshot.sh
-#   AREA                   smoke or pilot
+#   AREA                   smoke, smoke_fakes or pilot
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export CALIBRATION_ROOT=/global/cfs/cdirs/desicollab/users/xhall/CATALOGS
@@ -20,14 +20,18 @@ RUN=/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/pilot_s1_c3
 case "${AREA:?set AREA}" in
     smoke) BASE=$RUN/smoke; TARGET_LISTS=("$PILOT/targets_real.csv"); EXPOSURE_LIST=$PILOT/exposures_smoke.csv
            WINDOW_TABLES=("$PILOT/windows_real.csv") ;;
+    smoke_fakes)
+           BASE=$RUN/smoke_fakes; TARGET_LISTS=("$PILOT/targets_all.csv"); EXPOSURE_LIST=$PILOT/exposures_smoke.csv
+           WINDOW_TABLES=("$PILOT/windows_real.csv" "$PILOT/fakes/windows_fake.csv") ;;
     pilot) BASE=$RUN; TARGET_LISTS=("$PILOT/targets_all.csv"); EXPOSURE_LIST=$PILOT/exposures_default.csv
            WINDOW_TABLES=("$PILOT/windows_real.csv" "$PILOT/fakes/windows_fake.csv") ;;
-    *) echo "AREA must be smoke or pilot" >&2; return 2 ;;
+    *) echo "AREA must be smoke, smoke_fakes or pilot" >&2; return 2 ;;
 esac
 SHARDS=$BASE/shards
 INDEX=$BASE/index.npz
 BUNDLES=$BASE/bundles
 FITS=$BASE/fits
+TRUTH=$BASE/faketruth.parquet    # all fake truth of the shards in one file, written by the merge
 LOGS=$BASE/logs
 
 start_report() {
