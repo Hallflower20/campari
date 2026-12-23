@@ -62,7 +62,7 @@ def test_pulls(solver, host_flux):
 
 @pytest.mark.parametrize("host_flux", [0.0, 600.0])
 def test_pulls_default_config(host_flux):
-    """The shipped decam_config.yaml: 33 px stamps, 1 px grid."""
+    """The shipped decam_config.yaml."""
     pull = pulls([11, 12], "block", 30, 50, host_flux=host_flux, overrides={GRID + "type": "regular"})
     check_pulls(pull, f"default config host={host_flux:g}")
 
@@ -275,3 +275,120 @@ def test_smoothness_does_not_depend_on_the_grid_spacing():
         penalties.append(scene @ _scene_regulariser(2.0, image, ra, dec) @ scene)
     # Integral of f_xx^2 + f_yy^2 for a unit-height Gaussian of width s: 2 * (3/4) pi / s^2.
     np.testing.assert_allclose(penalties, 2.0 * 1.5 * np.pi / 25, rtol=0.03)
+
+
+def two_episodes(mjd):
+    return (triangle_lightcurve(150.0, 100.0, 120.0, 150.0)(mjd) + triangle_lightcurve(90.0, 400.0, 420.0, 450.0)(mjd))
+
+
+def test_two_light_episodes_union_and_envelope():
+    """With separate intervals the gap anchors the scene, and both episodes are recovered."""
+    epochs = np.concatenate([np.linspace(102, 148, 8), np.linspace(200, 350, 12), np.linspace(402, 448, 8)])
+    intervals = [(100.0, 150.0), (400.0, 450.0)]
+    overrides = options("block")
+    pull, ratio = [], []
+    for seed in range(30, 38):
+        stampset, truth = simulate_stampset(mjds=np.append(epochs, [10.0, 20.0]), lightcurve=two_episodes, seed=seed,
+                                            host_flux=600.0, host_sigma_px=6.0)
+        union = fit_stampset(stampset, "r", intervals=intervals, overrides=overrides)
+        envelope = fit_stampset(stampset, "r", 100.0, 450.0, overrides=overrides)
+        assert union.table["IN_WINDOW"].sum() == 16 and envelope.table["IN_WINDOW"].sum() == 28
+        assert (~union.table["IN_WINDOW"]).sum() == 14 and (~envelope.table["IN_WINDOW"]).sum() == 2
+        model = union.model
+        assert (model.pre_transient_images, model.post_transient_images) == (2, 12)
+        table, true = in_window(union, truth)
+        pull.append((table["FLUXCAL"] - true) / table["FLUXERR_FIT"])
+        wide = in_window(envelope, truth)[0].set_index("EXPNUM").loc[table["EXPNUM"], "FLUXERR_FIT"]
+        ratio.append(table["FLUXERR_FIT"].to_numpy() / wide.to_numpy())
+        assert union.flux_cov.shape == (16, 16)
+        np.testing.assert_allclose(np.sqrt(np.diag(union.flux_cov)), in_window(union, truth)[0]["FLUXERR_FIT"])
+    check_pulls(np.concatenate(pull), "two episodes, union")
+    ratio = np.concatenate(ratio)
+    print(f"flux errors, union / envelope: median {np.median(ratio):.3f}, largest {ratio.max():.3f}")
+    assert np.all(ratio < 1)  # the same data with fewer free parameters
+
+
+@pytest.mark.parametrize("solver", ["dense", "block"])
+def test_single_interval_is_the_plain_window(solver, monkeypatch):
+    """No mjd_intervals attribute (Roman callers), one interval, and mjd_start/mjd_end give identical bits."""
+    epochs = np.concatenate([mjds(7, 5), [230.0, 260.0]])  # anchors on both sides
+    stampset, _ = simulate_stampset(mjds=epochs, lightcurve=LIGHTCURVE, host_flux=600.0, host_sigma_px=6.0, seed=12)
+    fits = [fit_stampset(stampset, "r", intervals=[WINDOW], overrides=options(solver)),
+            fit_stampset(stampset, "r", *WINDOW, overrides=options(solver))]
+
+    def without_intervals(**kwargs):
+        kwargs.pop("mjd_intervals")
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.setattr(runner, "SimpleNamespace", without_intervals)
+    fits.append(fit_stampset(stampset, "r", *WINDOW, overrides=options(solver)))
+    assert not hasattr(fits[2].model.diaobj, "mjd_intervals")
+    for other in fits[1:]:
+        for name in ("best_fit_model_values", "flux", "sigma_flux", "model_images", "wgt_matrix"):
+            np.testing.assert_array_equal(getattr(fits[0].model, name), getattr(other.model, name))
+        assert (other.model.pre_transient_images, other.model.post_transient_images) == (7, 2)
+        assert fits[0].table.equals(other.table)
+
+
+@pytest.mark.parametrize("intervals", [[(100, 150), (140, 200)], [(150, 200), (100, 120)], [(100, 90)], []])
+def test_bad_intervals_are_refused(intervals):
+    from campari.run_one_object import in_transient_window
+    ends = (intervals[0][0], intervals[-1][1]) if intervals else (0, 1)
+    with pytest.raises(ValueError, match="disjoint"):
+        in_transient_window(SimpleNamespace(mjd_start=ends[0], mjd_end=ends[1], mjd_intervals=intervals), [120.0])
+    with pytest.raises(ValueError, match="do not span"):
+        in_transient_window(SimpleNamespace(mjd_start=0, mjd_end=9, mjd_intervals=[(1, 9)]), [2.0])
+
+
+def test_window_arguments():
+    stampset, _ = simulate_stampset(mjds=mjds(6, 3), seed=9)
+    with pytest.raises(ValueError, match="not both"):
+        fit_stampset(stampset, "r", *WINDOW, intervals=[WINDOW], overrides=options("block"))
+    with pytest.raises(ValueError, match="Give mjd_start"):
+        fit_stampset(stampset, "r", overrides=options("block"))
+
+
+def test_whole_number_spacing_warns(monkeypatch):
+    messages = []
+    monkeypatch.setattr(runner, "_warned_spacings", set())
+    monkeypatch.setattr(runner.SNLogger, "warning", lambda text: messages.append(text))
+    for spacing in (1.5, 0.75, 1.03, 0.97):
+        runner._warn_whole_spacing(spacing)
+    assert not messages
+    for spacing in (1.0, 1.0, 1.015, 1.985):
+        runner._warn_whole_spacing(spacing)
+    assert len(messages) == 3
+
+
+def test_default_grid_reaches_past_the_cutoff():
+    """Whatever the sub-pixel position of the target, the default grid covers the fitted pixels on every side."""
+    from campari.decam.image import DECamStampImage
+    from campari.model_building import make_regular_grid
+    with runner.campari_config() as cfg:
+        opt = cfg.value("photometry.campari")
+    grid = opt["grid_options"]
+    assert abs(grid["spacing"] - round(grid["spacing"])) > 0.02
+    stampset, _ = simulate_stampset(mjds=np.arange(8.0), seed=13)
+    for k in range(8):
+        cutout = DECamStampImage.from_stampset(stampset, k).get_ra_dec_cutout(35.0, -6.0, opt["cutout_size"])
+        ra, dec = make_regular_grid(cutout, spacing=grid["spacing"], subsize=grid["subsize"])
+        x, y = cutout.get_wcs().world_to_pixel(ra, dec)
+        xt, yt = cutout.get_wcs().world_to_pixel(35.0, -6.0)
+        reach = min(xt - x.min(), x.max() - xt, yt - y.min(), y.max() - yt)
+        assert reach > grid["cutoff"] + 1.5
+
+
+@pytest.mark.parametrize("mode", ["trunc2.5", "clip"])
+@pytest.mark.parametrize("samp, size", [(1.0, 65), (1.0, 64), (0.7, 65), (1.3, 45), (1.0, 25)])
+def test_cropping_the_psf_grid_changes_nothing(mode, samp, size):
+    from campari.decam.psf import PSFExGridPSF, PSFHandle
+    rng = np.random.default_rng(0)
+    r = (np.arange(size) - size // 2) * samp
+    grid = 1 / (1 + (r[:, None] ** 2 + r[None, :] ** 2) / 9) ** 2 * rng.uniform(0.9, 1.1, (size, size))  # rough, wide
+    full = PSFHandle(grid / grid.sum(), samp, 4.3, mode=mode)
+    crop = runner._crop_psf(full)
+    assert (crop.psf_grid.shape[0] < size) == (mode != "clip" and size > 40)
+    xs, ys = rng.uniform(5, 45, (2, 50))
+    stamps = [PSFExGridPSF(stamp_size=33, image=SimpleNamespace(psf_handle=h), _called_from_get_psf_object=True)
+              .get_stamps(xs, ys, 25, 25) for h in (full, crop)]
+    np.testing.assert_allclose(stamps[0], stamps[1], rtol=0, atol=1e-15)

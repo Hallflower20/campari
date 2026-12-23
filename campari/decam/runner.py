@@ -2,7 +2,8 @@
 
     table, cov = fit_bundle("SN.h5", band="r", mjd_start=56900, mjd_end=57100)
 
-Only epochs with mjd_start <= MJD <= mjd_end get a supernova flux. The others constrain the static scene.
+Only epochs with mjd_start <= MJD <= mjd_end get a supernova flux, or those in the union of `intervals` if given. The
+others constrain the static scene.
 
 Errors on the FLUXCAL scale (zeropoint 27.5), each in its own column:
 
@@ -37,13 +38,14 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import yaml
-from decam_cosmology.calibration.psf import DEFAULT_PHOT_STAMP
+from decam_cosmology.calibration.psf import DEFAULT_PHOT_STAMP, LANCZOS_A, parse_stamp_mode
 from snappl.config import Config
 from snappl.logger import SNLogger
 
 from campari.decam.bundle import read_stampset
 from campari.decam.image import DEFAULT_IGNORED_DQ_CODES, DECamStampImage
-from campari.decam.psf import PSFExGridPSF
+from campari.decam.psf import PSFExGridPSF, PSFHandle
+from campari.decam.windows import in_intervals
 
 DEFAULT_CONFIG = pathlib.Path(__file__).parent / "decam_config.yaml"
 FLUXCAL_ZP = 27.5
@@ -141,12 +143,48 @@ def drop_reasons(epochs):
     return reason
 
 
-def fit_stampset(stampset, band, mjd_start, mjd_end, ra=None, dec=None, config=None, overrides=None,
-                 object_type="SN", nprocs=1):
+def _crop_psf(handle):
+    """The PSF model without the outer grid cells that cannot affect a truncated stamp.
+
+    The "trunc<k>" modes set the stamp to zero beyond k * FWHM, and the kernel reaches LANCZOS_A grid steps. The
+    rendered stamps are the same to rounding, and rendering time falls steeply with the grid size (staging stores
+    65 x 65).
+    """
+    factor = parse_stamp_mode(handle.mode)
+    if factor is None:  # "clip" uses the whole grid
+        return handle
+    centre = handle.psf_grid.shape[0] // 2
+    reach = int(np.ceil(factor * handle.psf_fwhm / handle.psf_samp)) + LANCZOS_A + 1
+    if reach >= centre:
+        return handle
+    inner = slice(centre - reach, centre + reach + 1)
+    return PSFHandle(handle.psf_grid[inner, inner], handle.psf_samp, handle.psf_fwhm, mode=handle.mode)
+
+
+_warned_spacings = set()
+
+
+def _warn_whole_spacing(spacing):
+    """Warn, once per value, about a grid spacing within 0.02 px of a whole number."""
+    if abs(spacing - round(spacing)) < 0.02 and spacing not in _warned_spacings:
+        SNLogger.warning(f"grid_options.spacing is {spacing} px. Near whole numbers all grid points share one "
+                         "sub-pixel phase in an image, and PSF interpolation errors add up. Use e.g. 1.5 or 0.75.")
+        _warned_spacings.add(spacing)
+
+
+def fit_stampset(stampset, band, mjd_start=None, mjd_end=None, ra=None, dec=None, config=None, overrides=None,
+                 object_type="SN", nprocs=1, intervals=None):
     """Fit one band of a StampSet. See fit_bundle for the parameters. Returns a BundleFit."""
     ra = float(stampset.attrs["ra"] if ra is None else ra)
     dec = float(stampset.attrs["dec"] if dec is None else dec)
     name = str(stampset.attrs.get("name", "unnamed"))
+    if intervals is None:
+        if mjd_start is None or mjd_end is None:
+            raise ValueError("Give mjd_start and mjd_end, or intervals")
+        intervals = [(mjd_start, mjd_end)]
+    elif mjd_start is not None or mjd_end is not None:
+        raise ValueError("Give either mjd_start and mjd_end or intervals, not both")
+    intervals = [(float(start), float(end)) for start, end in intervals]
 
     sub = stampset.band(band)
     reason = drop_reasons(sub.epochs)
@@ -157,7 +195,7 @@ def fit_stampset(stampset, band, mjd_start, mjd_end, ra=None, dec=None, config=N
     sub = sub.select(usable)
     if len(sub) == 0:
         raise ValueError(f"{name}: no usable {band}-band epochs ({len(dropped)} dropped)")
-    in_window = (sub.epochs["mjd"] >= mjd_start) & (sub.epochs["mjd"] <= mjd_end)
+    in_window = in_intervals(sub.epochs["mjd"], intervals)
 
     with campari_config(config, overrides) as cfg:
         opt = cfg.value("photometry.campari")
@@ -169,10 +207,15 @@ def fit_stampset(stampset, band, mjd_start, mjd_end, ra=None, dec=None, config=N
             raise ValueError(f"{name}: no {band}-band epochs outside the supernova window, so the host and the "
                              "supernova are degenerate")
 
+        if grid["type"] == "regular":
+            _warn_whole_spacing(float(grid["spacing"]))
         stamp_mode, ignored = _pixel_rule(stampset.attrs, opt, name)
         images = [DECamStampImage.from_stampset(sub, k, stamp_mode=stamp_mode, ignored_dq_codes=ignored)
                   for k in range(len(sub))]
-        diaobj = SimpleNamespace(name=name, ra=ra, dec=dec, mjd_start=mjd_start, mjd_end=mjd_end)
+        for image in images:
+            image.psf_handle = _crop_psf(image.psf_handle)
+        diaobj = SimpleNamespace(name=name, ra=ra, dec=dec, mjd_start=intervals[0][0], mjd_end=intervals[-1][1],
+                                 mjd_intervals=intervals)
         gaussian_var = grid["gaussian_var"]
         model = _load_run_one_object()(
             diaobj=diaobj, object_type=object_type, image_list=images, size=size, band=band, fetch_SED=False,
@@ -258,8 +301,8 @@ def _build_table(sub, model, size, background_fitted):
     return table, None if cov is None else np.asarray(cov) * to_fluxcal ** 2
 
 
-def fit_bundle(bundle_path, band, mjd_start, mjd_end, ra=None, dec=None, config=None, overrides=None,
-               object_type="SN", nprocs=1):
+def fit_bundle(bundle_path, band, mjd_start=None, mjd_end=None, ra=None, dec=None, config=None, overrides=None,
+               object_type="SN", nprocs=1, intervals=None):
     """Fit one band of a bundle file.
 
     Parameters
@@ -272,6 +315,8 @@ def fit_bundle(bundle_path, band, mjd_start, mjd_end, ra=None, dec=None, config=
     overrides : dotted config field -> value, applied on top of config
     object_type : "SN" or "star"
     nprocs : processes used for model building
+    intervals : list of disjoint (start, end) in time order, instead of mjd_start and mjd_end, if the supernova may have
+        flux in several separate windows
 
     Returns
     -------
@@ -280,7 +325,7 @@ def fit_bundle(bundle_path, band, mjd_start, mjd_end, ra=None, dec=None, config=
     its stamp mode and DQ rule are used, and a config with another weight cutoff is refused.
     """
     fit = fit_stampset(read_stampset(bundle_path), band, mjd_start, mjd_end, ra=ra, dec=dec, config=config,
-                       overrides=overrides, object_type=object_type, nprocs=nprocs)
+                       overrides=overrides, object_type=object_type, nprocs=nprocs, intervals=intervals)
     if len(fit.dropped):
         SNLogger.warning(f"{bundle_path} {band}: dropped {len(fit.dropped)} epochs: "
                          f"{fit.dropped['REASON'].value_counts().to_dict()}")

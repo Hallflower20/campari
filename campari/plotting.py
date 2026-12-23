@@ -10,6 +10,8 @@ from astropy.io import fits
 from astropy.table import Table
 
 import snappl
+
+from campari.utils import in_transient_window
 from snappl.config import Config
 from snappl.logger import SNLogger
 from snappl.wcs import AstropyWCS
@@ -407,9 +409,13 @@ def plot_cutouts(cutout_image_list, ra, dec, diaobj=None, ncols=5, output_path=N
         # Label with MJD; color the title to distinguish detection vs. non-detection
         title_color = "black"
         if diaobj is not None:
-            mjd_start = getattr(diaobj, "mjd_start", None) or -np.inf
-            mjd_end = getattr(diaobj, "mjd_end", None) or np.inf
-            if mjd_start <= image.mjd <= mjd_end:
+            if getattr(diaobj, "mjd_intervals", None) is not None:
+                in_window = bool(in_transient_window(diaobj, image.mjd))
+            else:
+                mjd_start = getattr(diaobj, "mjd_start", None) or -np.inf
+                mjd_end = getattr(diaobj, "mjd_end", None) or np.inf
+                in_window = mjd_start <= image.mjd <= mjd_end
+            if in_window:
                 title_color = "red"
 
         ax.set_title(f"MJD {image.mjd:.7f} Texp: {image.exptime:.1f}s PkSNR:"
@@ -490,7 +496,7 @@ def plot_postrun_summary(lc_model, diaobj, output_path):
         SNLogger.warning("No weights found on lc_model; not masking any pixels in the post-run plot.")
         zero_weight = np.zeros((n_epochs, size, size), dtype=bool)
 
-    is_detection = (mjds >= diaobj.mjd_start) & (mjds <= diaobj.mjd_end)
+    is_detection = in_transient_window(diaobj, mjds)
 
     # The fit orders images as [non-detections..., detections...], each sorted by
     # MJD. For display we want strict time order.

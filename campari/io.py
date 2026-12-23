@@ -21,7 +21,7 @@ from snappl.lightcurve import Lightcurve
 from snappl.logger import SNLogger
 
 # Campari
-from campari.utils import calc_mag_and_err
+from campari.utils import calc_mag_and_err, in_transient_window
 
 # This supresses a warning because the Open Universe Simulations dates are not
 # FITS compliant.
@@ -87,7 +87,7 @@ def build_lightcurve(diaobj, lc_model, obj_pos_prov=None, dbclient=None, cam_pro
     }
 
     for i, img in enumerate(cutout_image_list):
-        if img.mjd >= diaobj.mjd_start and img.mjd <= diaobj.mjd_end:
+        if in_transient_window(diaobj, img.mjd):
             data_dict["mjd"].append(img.mjd)
             data_dict["observation_id"].append(str(img.observation_id))
             data_dict["sca"].append(img.sca)
@@ -102,7 +102,7 @@ def build_lightcurve(diaobj, lc_model, obj_pos_prov=None, dbclient=None, cam_pro
 
     # Only the block solver provides these.
     if lc_model.chi2_per_image is not None:
-        in_window = [diaobj.mjd_start <= img.mjd <= diaobj.mjd_end for img in cutout_image_list]
+        in_window = in_transient_window(diaobj, [img.mjd for img in cutout_image_list])
         data_dict["chi2"] = np.asarray(lc_model.chi2_per_image)[in_window]
         data_dict["npix"] = np.asarray(lc_model.npix_per_image)[in_window]
 

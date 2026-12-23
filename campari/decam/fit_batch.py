@@ -1,7 +1,10 @@
 """Fit many bundles.
 
-    python -m campari.decam.fit_batch --bundles <dir> --windows <table> --out-dir <dir>
-        [--names-file f] [--bands griz] [--config yaml] [--workers N] [--overwrite]
+    python -m campari.decam.fit_batch --bundles <dir> --windows <table> [<table> ...] --out-dir <dir>
+        [--fake-truth <shards>/fakes] [--names-file f] [--bands griz] [--config yaml] [--workers N] [--overwrite]
+
+Windows of real targets come from campari.decam.windows, those of injected fakes from the fake plan. A name may be in
+one table only.
 
 One fit per (target, band), written to the output directory as
 
@@ -12,6 +15,9 @@ One fit per (target, band), written to the output directory as
 Status is "done", "failed" (with the exception) or "skipped" (too few epochs). A rerun redoes a fit unless its
 marker says "done" for the same window and staging recipe. fit_config.json holds the config of the directory, and a
 run with another config is refused: use a new directory.
+
+A fake can lack its flux in an exposure although the plan says it is lit (truth status no_donor or no_zeropoint). Such
+an epoch is neither lit nor dark, so with --fake-truth it is left out of the fit, and counted as n_not_injected.
 
 Targets of kind "star" (from the windows table) are fitted without a static grid. Everything else uses the
 configured grid, and needs epochs outside its window to anchor it.
@@ -44,10 +50,13 @@ import pandas as pd  # noqa: E402
 from campari.decam.bundle import read_stampset  # noqa: E402
 from campari.decam.runner import (campari_config, drop_reasons, fit_stampset, save_covariance,  # noqa: E402
                                   save_table)
-from campari.decam.windows import read_windows  # noqa: E402
+from campari.decam.windows import in_intervals, parse_intervals, read_windows  # noqa: E402
 
 CONFIG_FILE = "fit_config.json"
 SUMMARY_FILE = "summary.csv"
+
+# Truth statuses of campari.decam.inject for epochs in which nothing was injected although the fake may be lit.
+NOT_INJECTED = ("no_donor", "no_zeropoint", "off_ccd")
 
 
 def _write_atomic(path, write):
@@ -69,6 +78,46 @@ def _read_json(path):
         return json.loads(path.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return None
+
+
+class FakeTruth:
+    """Epochs of injected fakes that must not be fitted, from the truth tables that staging writes.
+
+    path : directory of faketruth_<expnum>.parquet files, or one parquet file with their rows (columns name, expnum,
+        ccdnum and status), which is much faster to read for many exposures
+
+    Attributes
+    ----------
+    not_injected : dict name -> set of (expnum, ccdnum)
+    expnums : set of exposures with a truth table
+    """
+
+    def __init__(self, path):
+        path = pathlib.Path(path)
+        columns = ["name", "expnum", "ccdnum", "status"]
+        if path.is_dir():
+            files = sorted(path.glob("faketruth_*.parquet"))
+            if not files:
+                raise FileNotFoundError(f"No faketruth_*.parquet in {path}")
+            # From the file names, because an exposure without any fake has an empty table.
+            self.expnums = {int(f.stem.rsplit("_", 1)[1]) for f in files}
+        else:
+            files = [path]
+            self.expnums = set(pd.read_parquet(path, columns=["expnum"])["expnum"].astype(int))
+        self.not_injected = {}
+        for file in files:
+            rows = pd.read_parquet(file, columns=columns)
+            rows = rows[rows["status"].isin(NOT_INJECTED)]
+            for name, expnum, ccdnum in zip(rows["name"], rows["expnum"], rows["ccdnum"]):
+                self.not_injected.setdefault(str(name), set()).add((int(expnum), int(ccdnum)))
+
+    def usable(self, name, epochs):
+        """Boolean mask of the epochs of one fake whose injection state is what the plan says."""
+        unknown = set(epochs["expnum"].tolist()) - self.expnums
+        if unknown:
+            raise ValueError(f"no fake truth for {len(unknown)} exposures, e.g. {min(unknown)}")
+        bad = self.not_injected.get(name, set())
+        return np.array([(int(e), int(c)) not in bad for e, c in zip(epochs["expnum"], epochs["ccdnum"])], dtype=bool)
 
 
 def effective_config(config=None, overrides=None):
@@ -107,19 +156,30 @@ def _claim_directory(out_dir, settings, digest):
         tmp.unlink()
 
 
+def _uses_truth(window, job):
+    return window["kind"] == "fake" and job["truth"] is not None
+
+
 def _fit_one(stampset, name, band, window, out_dir, job):
     """Fit one (target, band) and write its files. Returns the marker."""
     start = time.perf_counter()
     marker = {"name": name, "band": band, "status": "failed", "kind": window["kind"], "source": window["source"],
-              "mjd_start": window["mjd_start"], "mjd_end": window["mjd_end"],
-              "recipe": str(stampset.attrs.get("recipe", "")), "config_digest": job["digest"],
+              "mjd_start": window["mjd_start"], "mjd_end": window["mjd_end"], "intervals": window["intervals"],
+              "fake_truth": _uses_truth(window, job), "recipe": str(stampset.attrs.get("recipe", "")),
+              "config_digest": job["digest"],
               "code_version": job["code_version"], "n_epochs": 0, "n_window": 0, "n_anchor": 0, "n_dropped": 0,
-              "n_flagged": 0, "chi2_dof": None, "message": ""}
+              "n_not_injected": 0, "n_flagged": 0, "chi2_dof": None, "message": ""}
     is_star = window["kind"] == "star"
-    epochs = stampset.epochs[stampset.epochs["band"] == band.encode()]
+    intervals = parse_intervals(window["intervals"])
+    stampset = stampset.select(stampset.epochs["band"] == band.encode())
+    if marker["fake_truth"]:
+        injected = job["truth"].usable(name, stampset.epochs)
+        marker["n_not_injected"] = int(np.sum(~injected))
+        stampset = stampset.select(injected)
+    epochs = stampset.epochs
     usable = drop_reasons(epochs) == ""
     mjd = epochs["mjd"][usable]
-    n_window = int(np.sum((mjd >= window["mjd_start"]) & (mjd <= window["mjd_end"])))
+    n_window = int(np.sum(in_intervals(mjd, intervals)))
     marker |= {"n_epochs": len(mjd), "n_window": n_window, "n_anchor": len(mjd) - n_window,
                "n_dropped": int(np.sum(~usable))}
 
@@ -142,8 +202,8 @@ def _fit_one(stampset, name, band, window, out_dir, job):
         overrides = dict(job["overrides"])
         if is_star:
             overrides["photometry.campari.grid_options.type"] = "none"
-        fit = fit_stampset(stampset, band, window["mjd_start"], window["mjd_end"], config=job["config"],
-                           overrides=overrides, object_type="star" if is_star else "SN")
+        fit = fit_stampset(stampset, band, intervals=intervals, config=job["config"], overrides=overrides,
+                           object_type="star" if is_star else "SN")
         _write_atomic(outputs[0], lambda tmp: save_table(fit.table, tmp))
         if fit.flux_cov is not None:
             _write_atomic(outputs[1], lambda tmp: save_covariance(fit.table, fit.flux_cov, tmp))
@@ -163,7 +223,7 @@ def _fit_one(stampset, name, band, window, out_dir, job):
 
 def _failure(name, band, window, job, message, details=""):
     """Record a failed fit."""
-    window = window or {"kind": "", "source": "", "mjd_start": None, "mjd_end": None}
+    window = window or {"kind": "", "source": "", "mjd_start": None, "mjd_end": None, "intervals": ""}
     marker = {"name": name, "band": band, "status": "failed", **window, "config_digest": job["digest"],
               "code_version": job["code_version"], "message": message, "traceback": details}
     out_dir = pathlib.Path(job["out_dir"])
@@ -178,7 +238,8 @@ def _is_finished(marker, window, recipe, job):
     base = pathlib.Path(job["out_dir"]) / f"{marker['name']}_{marker['band']}" if marker else None
     return (marker is not None and marker["status"] == "done" and marker["config_digest"] == job["digest"]
             and marker["recipe"] == recipe and marker["kind"] == window["kind"]
-            and marker["mjd_start"] == window["mjd_start"] and marker["mjd_end"] == window["mjd_end"]
+            and marker.get("intervals") == window["intervals"]
+            and marker.get("fake_truth") == _uses_truth(window, job)
             and base.with_name(base.name + ".parquet").exists())
 
 
@@ -247,13 +308,13 @@ def _run_pool(tasks, job, workers):
 
 def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, overrides=None, workers=1,
               overwrite=False, min_epochs=10, min_anchor_epochs=5, min_star_epochs=1, write_summary=True,
-              progress=None):
+              progress=None, fake_truth=None):
     """Fit all bands of many targets. See the module docstring for the files written.
 
     Parameters
     ----------
     bundles : directory of <name>.h5 object bundles
-    windows : table from campari.decam.windows, as a path or a DataFrame
+    windows : one windows table or a list of them, as paths or DataFrames, see campari.decam.windows.read_windows
     out_dir : output directory; holds fits of one config only
     names : targets to fit; default is every bundle in the directory
     bands : iterable of band letters
@@ -265,6 +326,8 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
     min_star_epochs : least number of usable epochs for stars
     write_summary : write summary.csv over everything in out_dir. Switch off in parallel tasks.
     progress : optional callable, given a line of text for every target finished
+    fake_truth : where the truth of injected fakes is, see FakeTruth (which is also accepted). None if no fakes are
+        fitted, or if staging already gave the epochs without flux a nonzero status.
 
     Returns
     -------
@@ -274,13 +337,9 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
     bundles, out_dir = pathlib.Path(bundles).resolve(), pathlib.Path(out_dir).resolve()
     if not bundles.is_dir():
         raise FileNotFoundError(f"No bundle directory {bundles}")
-    table = windows if isinstance(windows, pd.DataFrame) else read_windows(windows)
-    if "kind" not in table:
-        table = table.assign(kind=np.where(table["source"] == "star", "star", ""))
-    table = table.assign(name=table["name"].astype(str))
-    lookup = {row["name"]: {"kind": str(row["kind"]), "source": str(row["source"]),
+    lookup = {row["name"]: {"kind": str(row["kind"]), "source": str(row["source"]), "intervals": row["intervals"],
                             "mjd_start": float(row["mjd_start"]), "mjd_end": float(row["mjd_end"])}
-              for row in table.to_dict("records")}
+              for row in read_windows(windows).to_dict("records")}
     names = sorted(p.stem for p in bundles.glob("*.h5")) if names is None else [str(n) for n in names]
     names = list(dict.fromkeys(names))
 
@@ -289,7 +348,8 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
     job = {"bundles": str(bundles), "out_dir": str(out_dir), "bands": list(bands), "config": config,
            "overrides": dict(overrides or {}), "digest": digest, "code_version": code_version(),
            "overwrite": overwrite, "min_epochs": min_epochs, "min_anchor_epochs": min_anchor_epochs,
-           "min_star_epochs": min_star_epochs}
+           "min_star_epochs": min_star_epochs,
+           "truth": fake_truth if fake_truth is None or isinstance(fake_truth, FakeTruth) else FakeTruth(fake_truth)}
 
     tasks = [(name, lookup.get(name)) for name in names]
     results = _run_pool(tasks, job, workers) if workers > 1 else (_run_target(*task, job) for task in tasks)
@@ -336,7 +396,9 @@ def describe(results):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m campari.decam.fit_batch", description="Fit many bundles.")
     parser.add_argument("--bundles", required=True, help="directory of <name>.h5 bundles")
-    parser.add_argument("--windows", required=True, help="table from campari.decam.windows")
+    parser.add_argument("--windows", required=True, nargs="+",
+                        help="tables from campari.decam.windows and of the fake plan (windows_fake.csv)")
+    parser.add_argument("--fake-truth", help="directory of faketruth_<expnum>.parquet, or one parquet of their rows")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--names-file", help="text file with one target name per line; default every bundle")
     parser.add_argument("--bands", default="griz")
@@ -354,6 +416,7 @@ def main(argv=None):
     results = fit_batch(args.bundles, args.windows, args.out_dir, names=names, bands=args.bands, config=args.config,
                         workers=args.workers, overwrite=args.overwrite, min_epochs=args.min_epochs,
                         min_anchor_epochs=args.min_anchor_epochs, min_star_epochs=args.min_star_epochs,
+                        fake_truth=args.fake_truth,
                         progress=lambda line: print(line, flush=True))
     if len(results) == 0:
         print("nothing to fit")

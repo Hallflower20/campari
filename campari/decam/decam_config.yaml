@@ -2,9 +2,11 @@
 #
 # STARTING POINTS, NOT TUNED: cutout_size, grid_options.spacing, subsize and cutoff are first guesses for DECam
 # seeing. Tune them on injected fakes, never on real supernovae.
-# Avoid whole-number grid spacings: every grid point then has the same sub-pixel phase in an image, and the errors of
-# the package's Lanczos-3 PSF interpolation add up. In noiseless simulations of a compact host, flux errors at 1.0 and
-# 2.0 px are 8 times those at 0.75 and 1.5 px.
+#
+# Grid spacing: whole-pixel spacings put every grid point at the same sub-pixel phase in an image, so the Lanczos-3
+# interpolation errors of the package's PSF renderer add coherently. In simulations with a compact host the flux
+# residuals are 0.33 sigma rms at 1.0 and 2.0 px, against 0.03 to 0.06 at 0.75 and 1.5 px. The final value is to be
+# confirmed on injected fakes in real images.
 
 photometry:
   campari:
@@ -38,8 +40,8 @@ photometry:
     grid_options:
       type: regular
       percentiles: []
-      spacing: 1.0       # starting point, see above. Native pixels
-      subsize: 33        # starting point, see above. Grid width in pixels: reaches 3 px past the cutoff radius
+      spacing: 1.5       # see above. Native pixels
+      subsize: 33        # starting point, see above. Grid width in pixels: reaches 2.5 px past the cutoff radius
       turn_grid_off: false
       gaussian_var: -1   # Gaussian weighting off
       cutoff: 13         # starting point, see above. Radius in pixels

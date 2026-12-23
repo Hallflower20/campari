@@ -25,7 +25,7 @@ from campari.model_building import (
 from campari.plotting import plot_cutouts
 from campari.solver import SceneAccumulator, smoothness_regulariser
 from campari.utils import (banner, calculate_local_surface_brightness, campari_lightcurve_model,
-                           convert_band_name, get_weights)
+                           convert_band_name, get_weights, in_transient_window)
 from snappl.config import Config
 from snappl.logger import SNLogger
 
@@ -67,6 +67,17 @@ def _build_model_for_one_image_worker(index, kwarg_dict):
     image = _shared_image_list[index]
     whole_sca_wcs = _shared_whole_sca_wcs_list[index]
     return build_model_for_one_image(image=image, image_index=index, whole_sca_wcs=whole_sca_wcs, **kwarg_dict)
+
+
+def _count_transient_free(diaobj, mjd):
+    """(pre, post): images before the transient window, and all other images without a free flux.
+
+    With mjd_intervals, images in the gaps count as post, so that pre + post is always the number of images without the
+    transient.
+    """
+    mjd = np.asarray(mjd, dtype=float)
+    pre = np.sum(mjd < diaobj.mjd_start)
+    return pre, np.sum(~in_transient_window(diaobj, mjd)) - pre
 
 
 def _iterate_models(indices, cutout_image_list, whole_sca_wcs_list, kwarg_dict, nprocs):
@@ -286,7 +297,7 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
 
     # Non detection images first, then detection images, each sorted by MJD. Done on indices so that the same
     # reordering is applied to the whole SCA WCS list.
-    in_window = [diaobj.mjd_start <= a.mjd <= diaobj.mjd_end for a in cutout_image_list]
+    in_window = in_transient_window(diaobj, [a.mjd for a in cutout_image_list])
     detect_idx = [i for i, w in enumerate(in_window) if w]
     nondetect_idx = [i for i, w in enumerate(in_window) if not w]
     detect_idx = [detect_idx[j] for j in np.argsort([cutout_image_list[i].mjd for i in detect_idx])]
@@ -343,7 +354,7 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
     # Pixel scale in arcsec/pixel, used only for the local surface brightness. Defaults to the Roman WFI
     # value; set photometry.campari.pixel_scale for other instruments (e.g. 0.263 for DECam).
     pixel_scale = Config.get().value("photometry.campari.pixel_scale", default=0.11)
-    no_transient_cutouts = [a for a in cutout_image_list if a.mjd < diaobj.mjd_start or a.mjd > diaobj.mjd_end]
+    no_transient_cutouts = cutout_image_list[:num_nondetect_images]
     if len(no_transient_cutouts) > 0:
         LSB = calculate_local_surface_brightness(no_transient_cutouts, cutout_pix=2, zp=common_zpt,
                                                  pixel_scale=pixel_scale)
@@ -371,13 +382,13 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
         else:
             weights = [np.ones(size**2)] * num_total_images
         fit = _fit_block(cutout_image_list, whole_sca_wcs_list, weights, num_detect_images, kwarg_dict, nprocs)
-        mjd = np.array([im.mjd for im in cutout_image_list])
+        num_pre, num_post = _count_transient_free(diaobj, [im.mjd for im in cutout_image_list])
         sca_xs, sca_ys = map(list, zip(*[wcs.world_to_pixel(diaobj.ra, diaobj.dec) for wcs in whole_sca_wcs_list]))
         return campari_lightcurve_model(
             ra_grid=ra_grid, dec_grid=dec_grid, LSB=LSB, sca_x_locations=sca_xs, sca_y_locations=sca_ys,
             cutout_image_list=cutout_image_list, galaxy_images=np.array(galaxy_images), noise_maps=np.array(noise_maps),
             diaobj=diaobj, object_type=object_type, sky_background=sky_background,
-            pre_transient_images=np.sum(mjd < diaobj.mjd_start), post_transient_images=np.sum(mjd > diaobj.mjd_end),
+            pre_transient_images=num_pre, post_transient_images=num_post,
             original_zpts=original_zpts, common_zpt=common_zpt, **fit)
 
     if nprocs > 1:
@@ -465,9 +476,8 @@ def run_one_object(diaobj=None, object_type=None, image_list=None, size=None, ba
 
     banner("Solving Photometry")
 
-    mjd = np.array([im.mjd for im in cutout_image_list])
-    num_pre_transient_images = np.sum(mjd < diaobj.mjd_start)
-    num_post_transient_images = np.sum(mjd > diaobj.mjd_end)
+    num_pre_transient_images, num_post_transient_images = \
+        _count_transient_free(diaobj, [im.mjd for im in cutout_image_list])
 
     # These if statements can definitely be written more elegantly.
     if not make_initial_guess:

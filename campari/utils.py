@@ -374,6 +374,26 @@ def convert_band_name(old_band):
     return band
 
 
+def in_transient_window(diaobj, mjd):
+    """Boolean array: which MJDs have a free transient flux.
+
+    That is mjd_start <= mjd <= mjd_end, unless diaobj has an attribute mjd_intervals, a list of disjoint (start, end) in
+    time order. Then it is the union of the intervals, ends included, and mjd_start and mjd_end must be its two ends.
+    Images in the gaps constrain the static scene like any other image without the transient.
+    """
+    mjd = np.asarray(mjd, dtype=float)
+    intervals = getattr(diaobj, "mjd_intervals", None)
+    if intervals is None:
+        return (mjd >= diaobj.mjd_start) & (mjd <= diaobj.mjd_end)
+    edges = np.array(intervals, dtype=float).reshape(-1, 2)
+    if len(edges) == 0 or not (np.all(edges[:, 0] <= edges[:, 1]) and np.all(edges[1:, 0] > edges[:-1, 1])):
+        raise ValueError(f"mjd_intervals must be disjoint (start, end) pairs in time order, got {intervals}")
+    if edges[0, 0] != diaobj.mjd_start or edges[-1, 1] != diaobj.mjd_end:
+        raise ValueError(f"mjd_intervals {intervals} do not span mjd_start={diaobj.mjd_start} to "
+                         f"mjd_end={diaobj.mjd_end}")
+    return np.any((mjd[..., None] >= edges[:, 0]) & (mjd[..., None] <= edges[:, 1]), axis=-1)
+
+
 def calc_mag_and_err(flux, sigma_flux, band, zp=None):
     """This function calculates the magnitude and magnitude error from the
        flux.

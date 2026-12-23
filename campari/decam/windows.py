@@ -9,9 +9,9 @@ This module reads the windows the pipeline saved (`windows.parquet`), which are 
 batches with overlapping seasons. The IN_BASELINE flags of the points table cannot replace them: they mark the
 epochs chosen for the baseline, usually only those before the light, so they do not say where it ends.
 
-A campari fit has one window per target, so a target with several light windows gets their envelope, from the
-earliest start to the latest end. The column `intervals` keeps the separate windows ("start:end;start:end", with
-overlapping ones merged). The gaps between them are dark by the same rule, but the fit does not use them as anchors yet.
+A target can have several light windows. The column `intervals` lists them ("start:end;start:end", overlapping ones
+merged), and the flux is free in their union. The gaps between them are dark by the same rule, so those epochs anchor
+the scene too. mjd_start and mjd_end are the two ends of the union.
 
     python -m campari.decam.windows --targets targets.csv --out windows.csv
 
@@ -22,6 +22,8 @@ undetected   measured by the pipeline, no light found: one pseudo-season
 unmeasured   a supernova candidate the pipeline has no light curve for: one pseudo-season
 blank        blank-sky position: one pseudo-season
 star         all time (stars are fitted without a static grid)
+
+Injected fakes are not handled here: their windows come from the fake plan (campari.decam.fakes).
 
 A pseudo-season is one observing season (1 July to 30 June), picked from the name by a seeded hash. The other
 seasons then anchor the scene as they do for a real supernova.
@@ -46,7 +48,6 @@ DEFAULT_ASSOCIATION = _DES5YR / "raw_des_1516" / "measure" / "scoring" / "associ
 DEFAULT_SEASONS = (2013, 2014, 2015, 2016, 2017)
 DEFAULT_SEED = 20261222
 ALL_TIME = (0.0, 100000.0)
-SN_KINDS = ("sn", "fake")
 
 
 def _read(path, columns):
@@ -91,6 +92,28 @@ def light_intervals(light_windows=DEFAULT_LIGHT_WINDOWS, association=DEFAULT_ASS
     return {name: merge_intervals(rows["lo"], rows["hi"]) for name, rows in windows.groupby(names)}
 
 
+def format_intervals(intervals):
+    """Text form of a list of (start, end), as in the `intervals` column."""
+    return ";".join(f"{float(start)}:{float(end)}" for start, end in intervals)
+
+
+def parse_intervals(text):
+    """Inverse of format_intervals."""
+    intervals = [tuple(float(edge) for edge in part.split(":")) for part in text.split(";")]
+    if any(len(pair) != 2 for pair in intervals):
+        raise ValueError(f"Cannot read intervals {text!r}")
+    return intervals
+
+
+def in_intervals(mjd, intervals):
+    """Boolean array: MJDs inside any (start, end), ends included."""
+    mjd = np.asarray(mjd, dtype=float)
+    inside = np.zeros(mjd.shape, dtype=bool)
+    for start, end in intervals:
+        inside |= (mjd >= start) & (mjd <= end)
+    return inside
+
+
 def _to_target_names(ids, association):
     ids = ids.astype(str).str.strip()
     if association is None:
@@ -107,17 +130,17 @@ def _to_target_names(ids, association):
 
 def make_windows(targets, light_windows=DEFAULT_LIGHT_WINDOWS, measured=DEFAULT_MEASURED,
                  association=DEFAULT_ASSOCIATION, seasons=DEFAULT_SEASONS, seed=DEFAULT_SEED):
-    """Windows table for a DataFrame of targets with columns name and kind ("sn", "fake", "star" or "blank")."""
+    """Windows table for a DataFrame of targets with columns name and kind ("sn", "star" or "blank")."""
     names = targets["name"].astype(str).str.strip()
     kinds = targets["kind"].astype(str)
     if names.duplicated().any():
         raise ValueError(f"Duplicate target names, e.g. {names[names.duplicated()].iloc[0]}")
-    unknown = set(kinds) - {*SN_KINDS, "star", "blank"}
+    unknown = set(kinds) - {"sn", "star", "blank"}
     if unknown:
         raise ValueError(f"Unknown target kinds {sorted(unknown)}")
 
     light, measured_names = {}, set()
-    if kinds.isin(SN_KINDS).any():
+    if (kinds == "sn").any():
         light = light_intervals(light_windows, association)
         measured_names = set(_to_target_names(_read(measured, ["SNID"])["SNID"], association))
 
@@ -125,7 +148,7 @@ def make_windows(targets, light_windows=DEFAULT_LIGHT_WINDOWS, measured=DEFAULT_
     for name, kind in zip(names, kinds):
         if kind == "star":
             source, intervals = "star", [ALL_TIME]
-        elif kind in SN_KINDS and name in light:
+        elif kind == "sn" and name in light:
             source, intervals = "pipeline", light[name]
         else:
             if kind == "blank":
@@ -134,23 +157,56 @@ def make_windows(targets, light_windows=DEFAULT_LIGHT_WINDOWS, measured=DEFAULT_
                 source = "undetected" if name in measured_names else "unmeasured"
             intervals = [pseudo_season(name, seasons, seed)]
         rows.append((name, kind, float(intervals[0][0]), float(intervals[-1][1]), source,
-                     ";".join(f"{start}:{end}" for start, end in intervals)))
+                     format_intervals(intervals)))
     return pd.DataFrame(rows, columns=["name", "kind", "mjd_start", "mjd_end", "source", "intervals"])
 
 
-def read_windows(path):
-    """Read a windows table (csv or parquet) and check it."""
-    path = pathlib.Path(path)
-    table = pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path, dtype={"name": str})
+def read_windows(tables):
+    """Read and check one windows table or several, and return them as one.
+
+    tables : path (csv or parquet), DataFrame, or a list of these. Needs columns name, mjd_start, mjd_end and source. A
+        missing `kind` is filled with "star" or "fake" if that is the source, else "". A missing `intervals` means the
+        single interval from mjd_start to mjd_end.
+
+    A name may appear only once over all tables.
+    """
+    if isinstance(tables, (str, pathlib.Path, pd.DataFrame)):
+        tables = [tables]
+    parts = []
+    for k, item in enumerate(tables):
+        if isinstance(item, pd.DataFrame):
+            label, part = f"windows table {k + 1}", item.copy()
+        else:
+            label, path = str(item), pathlib.Path(item)
+            part = pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path, dtype={"name": str})
+        parts.append(_check_windows(part, label).assign(_table=label))
+    table = pd.concat(parts, ignore_index=True)
+    repeated = table[table["name"].duplicated(keep=False)].sort_values("name")
+    if len(repeated):
+        first = repeated[repeated["name"] == repeated["name"].iloc[0]]
+        raise ValueError(f"{repeated['name'].nunique()} names have more than one window, e.g. "
+                         f"{first['name'].iloc[0]} in {' and '.join(first['_table'])}")
+    return table.drop(columns="_table")
+
+
+def _check_windows(table, label):
     missing = {"name", "mjd_start", "mjd_end", "source"} - set(table.columns)
     if missing:
-        raise ValueError(f"{path} lacks columns {sorted(missing)}")
+        raise ValueError(f"{label} lacks columns {sorted(missing)}")
     table["name"] = table["name"].astype(str).str.strip()
-    if table["name"].duplicated().any():
-        raise ValueError(f"{path} lists some names more than once")
-    if not np.all(table["mjd_start"] < table["mjd_end"]):
-        raise ValueError(f"{path} has windows that are empty or not finite")
-    return table
+    start, end = table["mjd_start"].to_numpy(float), table["mjd_end"].to_numpy(float)
+    if not (np.all(np.isfinite(start) & np.isfinite(end)) and np.all(start < end)):
+        raise ValueError(f"{label} has windows that are empty or not finite")
+    if "kind" not in table:
+        table["kind"] = [source if source in ("star", "fake") else "" for source in table["source"]]
+    if "intervals" not in table:
+        table["intervals"] = [format_intervals([pair]) for pair in zip(start, end)]
+    for name, text, first, last in zip(table["name"], table["intervals"], start, end):
+        pairs = parse_intervals(text)
+        if (pairs[0][0], pairs[-1][1]) != (first, last) or merge_intervals(*zip(*pairs)) != pairs:
+            raise ValueError(f"{label}: intervals {text} of {name} are not disjoint intervals in time order from "
+                             f"{first} to {last}")
+    return table[["name", "kind", "mjd_start", "mjd_end", "source", "intervals"]]
 
 
 def main(argv=None):

@@ -159,3 +159,61 @@ def test_command_line(setup, tmp_path, capsys):
     assert "4 already finished" in capsys.readouterr().out
     (tmp_path / "names.txt").write_text("broken\n")
     assert fb.main(args) == 1
+
+
+def test_separate_windows_reach_the_fit(setup):
+    windows = setup["windows"].assign(intervals="")
+    windows["intervals"] = [f"{a}:{b}" for a, b in zip(windows["mjd_start"], windows["mjd_end"])]
+    windows.loc[windows["name"] == "sn1", "intervals"] = "100.0:130.0;170.0:200.0"
+    run = {**setup, "windows": windows, "names": ["sn1"], "bands": "g", "min_anchor_epochs": 1}
+    fb.fit_batch(**run)
+    table = pd.read_parquet(setup["out_dir"] / "sn1_g.parquet")
+    mjd = table["MJD"]
+    np.testing.assert_array_equal(table["IN_WINDOW"], ((mjd >= 100) & (mjd <= 130)) | ((mjd >= 170) & (mjd <= 200)))
+    marker = json.loads((setup["out_dir"] / "sn1_g.json").read_text())
+    assert (marker["n_window"], marker["n_anchor"]) == (4, 10)
+    # The envelope is unchanged, but the fit is not the same one.
+    windows.loc[windows["name"] == "sn1", "intervals"] = "100.0:200.0"
+    assert actions(fb.fit_batch(**run | {"windows": windows})) == {("sn1", "g"): "done"}
+
+
+@pytest.fixture
+def fake_setup(setup, tmp_path):
+    """A fake whose exposures 100009 and 100010 (lit) got no flux, plus one real target, with their truth tables."""
+    light = triangle_lightcurve(300, 100, 130, 200)
+    write_target(setup["bundles"], "FAKE1", lambda mjd: light(mjd), bands="g", seed=80)
+    truth = tmp_path / "fakes"
+    truth.mkdir()
+    status = {100009: "no_donor", 100010: "no_zeropoint", 100001: "zero_flux", 100011: "masked"}
+    for expnum in range(100000, 100014):
+        pd.DataFrame({"name": ["FAKE1", "FAKE2"], "expnum": expnum, "ccdnum": [35, 35],
+                      "status": [status.get(expnum, "injected"), "no_donor"]}).to_parquet(
+            truth / f"faketruth_{expnum}.parquet")
+    plan = pd.DataFrame({"name": ["FAKE1"], "mjd_start": [100.0], "mjd_end": [200.0], "source": ["fake"]})
+    return setup | {"windows": [setup["windows"], plan], "names": ["FAKE1", "sn1"], "bands": "g"}, truth
+
+
+def test_epochs_without_injected_flux_are_left_out(fake_setup):
+    run, truth = fake_setup
+    results = fb.fit_batch(**run, fake_truth=truth).set_index("name")
+    assert set(results["action"]) == {"done"}
+    assert results.loc["FAKE1", "n_not_injected"] == 2 and results.loc["sn1", "n_not_injected"] == 0
+    table = pd.read_parquet(run["out_dir"] / "FAKE1_g.parquet")
+    assert set(table["EXPNUM"]) == set(range(100000, 100014)) - {100009, 100010}
+    assert results.loc["FAKE1", "n_epochs"] == 12
+
+    # One file with all rows does the same, and the answer is part of what makes a fit finished.
+    one = truth.parent / "truth.parquet"
+    pd.concat(pd.read_parquet(p) for p in truth.glob("*.parquet")).to_parquet(one)
+    assert actions(fb.fit_batch(**run, fake_truth=one)) == {("FAKE1", "g"): "kept", ("sn1", "g"): "kept"}
+    assert actions(fb.fit_batch(**run)) == {("FAKE1", "g"): "done", ("sn1", "g"): "kept"}
+
+
+def test_missing_truth_is_a_failure(fake_setup):
+    run, truth = fake_setup
+    (truth / "faketruth_100003.parquet").unlink()
+    results = fb.fit_batch(**run, fake_truth=truth).set_index("name")
+    assert results.loc["FAKE1", "action"] == "failed" and "100003" in results.loc["FAKE1", "message"]
+    assert results.loc["sn1", "action"] == "done"
+    with pytest.raises(FileNotFoundError):
+        fb.fit_batch(**run, fake_truth=truth.parent / "bundles")

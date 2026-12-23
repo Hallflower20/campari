@@ -101,3 +101,34 @@ def test_bad_input(products, tmp_path):
     pd.DataFrame({"name": ["1"], "mjd_start": [5.0], "mjd_end": [5.0], "source": ["x"]}).to_csv(tmp_path / "w.csv")
     with pytest.raises(ValueError, match="empty"):
         windows.read_windows(tmp_path / "w.csv")
+
+
+def test_reading_several_tables(products, tmp_path):
+    real = windows.make_windows(TARGETS, **products)
+    real.to_csv(tmp_path / "real.csv", index=False)
+    # As written by the fake plan: no kind and no intervals.
+    fake = pd.DataFrame({"name": ["F1", "F2"], "mjd_start": [1.5, 2.0], "mjd_end": [10.0, 20.25], "source": "fake"})
+    fake.to_csv(tmp_path / "fake.csv", index=False)
+    table = windows.read_windows([tmp_path / "real.csv", tmp_path / "fake.csv"]).set_index("name")
+    assert len(table) == 8
+    assert table.loc["F2", "kind"] == "fake" and table.loc["F2", "intervals"] == "2.0:20.25"
+    assert table.loc["101", "intervals"] == "56940.5:57410.5;57940.5:58210.5"
+    pd.testing.assert_frame_equal(windows.read_windows(real), real)
+
+    clash = fake.assign(name=["F3", "101"])
+    with pytest.raises(ValueError, match="e.g. 101 in .*real.csv and windows table 2"):
+        windows.read_windows([tmp_path / "real.csv", clash])
+
+
+@pytest.mark.parametrize("text", ["1.0:5.0", "0.0:4.0;3.0:9.0", "5.0:9.0;0.0:4.0", "0.0:9.0:1.0"])
+def test_inconsistent_intervals_are_refused(text):
+    table = pd.DataFrame({"name": ["1"], "mjd_start": [0.0], "mjd_end": [9.0], "source": ["x"], "intervals": [text]})
+    with pytest.raises(ValueError, match="intervals"):
+        windows.read_windows(table)
+
+
+def test_interval_helpers():
+    pairs = [(1.0, 2.5), (57000.123456789, 57001.0)]
+    assert windows.parse_intervals(windows.format_intervals(pairs)) == pairs
+    np.testing.assert_array_equal(windows.in_intervals([0.9, 1.0, 2.5, 3.0, 57000.5], pairs), [0, 1, 1, 0, 1])
+    assert windows.merge_intervals([5, 0, 3], [6, 3, 4]) == [(0.0, 4.0), (5.0, 6.0)]
