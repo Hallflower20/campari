@@ -217,63 +217,190 @@ def write_stampset(path, stampset, kind, **attrs):
     return path
 
 
-def read_stampset(path):
-    """Read a shard or a bundle written by `write_stampset`."""
+def _read_attrs(f):
+    attrs = {}
+    for key, value in f.attrs.items():
+        attrs[key] = _as_str(value) if isinstance(value, (bytes, np.bytes_, str)) else value
+    if _LONG_ATTR_GROUP in f:
+        for key, dset in f[_LONG_ATTR_GROUP].items():
+            attrs[key] = _as_str(dset[()])
+    return attrs
+
+
+def read_stampset(path, rows=None):
+    """Read a shard or a bundle written by `write_stampset`.
+
+    rows, if given, is a strictly increasing sequence of row indices: only those stamps are read.
+    """
     import h5py
 
     with h5py.File(path, "r") as f:
         if _as_str(f.attrs.get("schema", "")) != SCHEMA:
             raise ValueError(f"{path} is not a {SCHEMA} file")
-        attrs = {}
-        for key, value in f.attrs.items():
-            attrs[key] = _as_str(value) if isinstance(value, (bytes, np.bytes_, str)) else value
-        if _LONG_ATTR_GROUP in f:
-            for key, dset in f[_LONG_ATTR_GROUP].items():
-                attrs[key] = _as_str(dset[()])
-        return StampSet(f["epochs"][()], f["image"][()], f["mask"][()], f["psf_grid"][()],
-                        [_as_str(w) for w in f["wcs"][()]], attrs=attrs)
+        attrs = _read_attrs(f)
+        if rows is None:
+            sel = ()
+        else:
+            sel = np.asarray(rows, dtype=np.int64)
+            if sel.size > 1 and np.any(np.diff(sel) <= 0):
+                raise ValueError("rows must be strictly increasing")
+        return StampSet(f["epochs"][sel], f["image"][sel], f["mask"][sel], f["psf_grid"][sel],
+                        [_as_str(w) for w in np.atleast_1d(f["wcs"][sel])], attrs=attrs)
 
 
-def merge_shards(shard_paths, out_dir, targets, target_kind="sn", names=None):
+class ShardIndex:
+    """Which target has a stamp in which row of which shard, without the pixels.
+
+    Built once by `index_shards` (it reads only the epoch table of every shard), then used by `merge_shards`
+    to read just the rows of the targets being merged, so that merging can be split over many processes and
+    never holds more than a few targets' stamps in memory.
+
+    Attributes
+    ----------
+    shards : list of str, shard paths
+    attrs : list of dict, the file attributes of each shard without the per-exposure ones
+    shard_id, row : int arrays, one entry per stamp
+    name : str array, the target of each stamp
+    """
+
+    def __init__(self, shards, attrs, shard_id, row, name):
+        self.shards = [str(x) for x in shards]
+        self.attrs = list(attrs)
+        self.shard_id = np.asarray(shard_id, dtype=np.int64)
+        self.row = np.asarray(row, dtype=np.int64)
+        self.name = np.asarray(name, dtype=str)
+
+    def __len__(self):
+        return len(self.row)
+
+    @property
+    def recipes(self):
+        return sorted({str(a.get("recipe", "")) for a in self.attrs})
+
+    @property
+    def shared_attrs(self):
+        """Attributes with the same value in every indexed shard."""
+        shared = None
+        for a in self.attrs:
+            shared = dict(a) if shared is None else {k: v for k, v in shared.items() if k in a and a[k] == v}
+        return shared or {}
+
+    @property
+    def digest(self):
+        """Identifies the set of shards (names and recipes), so a bundle can tell whether it is up to date."""
+        import hashlib
+
+        text = json.dumps(sorted((pathlib.Path(sh).name, str(a.get("recipe", "")), str(a.get("fake_plan", "")))
+                                 for sh, a in zip(self.shards, self.attrs)))
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+    def names(self):
+        return np.unique(self.name)
+
+    def rows_for(self, names):
+        """dict shard_id -> increasing row indices holding stamps of the given targets."""
+        keep = np.isin(self.name, np.asarray(list(names), dtype=str))
+        out = {}
+        for sid in np.unique(self.shard_id[keep]):
+            out[int(sid)] = np.sort(self.row[keep & (self.shard_id == sid)])
+        return out
+
+    def save(self, path):
+        path = pathlib.Path(path)
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.npz")
+        np.savez_compressed(tmp, shards=np.asarray(self.shards, dtype=str), attrs=json.dumps(self.attrs, default=str),
+                            shard_id=self.shard_id, row=self.row, name=self.name)
+        os.replace(tmp, path)
+        return path
+
+    @classmethod
+    def load(cls, path):
+        with np.load(path, allow_pickle=False) as z:
+            return cls(z["shards"].tolist(), json.loads(str(z["attrs"])), z["shard_id"], z["row"], z["name"])
+
+
+def index_shards(shard_paths):
+    """Build a ShardIndex from shard files. Reads only attributes and the epoch table of each shard."""
+    import h5py
+
+    shards, attrs, shard_id, row, name = [], [], [], [], []
+    for sp in shard_paths:
+        with h5py.File(sp, "r") as f:
+            if _as_str(f.attrs.get("schema", "")) != SCHEMA:
+                raise ValueError(f"{sp} is not a {SCHEMA} file")
+            a = {k: (v.item() if isinstance(v, np.generic) else v) for k, v in _read_attrs(f).items()
+                 if k not in _PER_SHARD_ATTRS}
+            names = np.char.decode(f["epochs"]["name"]) if f["epochs"].shape[0] else np.array([], dtype=str)
+        if len(names) == 0:
+            continue
+        sid = len(shards)
+        shards.append(str(sp))
+        attrs.append(a)
+        shard_id.append(np.full(len(names), sid, dtype=np.int64))
+        row.append(np.arange(len(names), dtype=np.int64))
+        name.append(names)
+    if not shards:
+        return ShardIndex([], [], [], [], np.array([], dtype=str))
+    return ShardIndex(shards, attrs, np.concatenate(shard_id), np.concatenate(row), np.concatenate(name))
+
+
+def merge_shards(shards, out_dir, targets, target_kind="sn", names=None, overwrite=True):
     """Build one object bundle per target from exposure shards.
 
     Parameters
     ----------
-    shard_paths : iterable of paths to exposure shards
+    shards : a ShardIndex, or an iterable of paths to exposure shards (indexed on the fly)
     out_dir : directory for `<name>.h5` bundles
     targets : mapping name -> (ra_deg, dec_deg)
-    target_kind : "sn", "star", "fake" or "blank"; stored in each bundle
-    names : optional subset of target names to write
+    target_kind : "sn", "star", "fake" or "blank" for every target, or a mapping name -> kind; stored in
+        each bundle
+    names : optional subset of target names to write. Only their stamps are read.
+    overwrite : if False, a bundle already present and built from the same set of shards is left alone
 
     Returns
     -------
-    dict name -> path of the bundle written. Targets with no stamp in any shard are omitted.
+    dict name -> path of the bundle written (or kept). Targets with no stamp in any shard are omitted.
 
-    Shard attributes that are identical in every contributing shard (e.g. recipe, stamp mode, fit radius) are
-    copied to the bundles. Rows are sorted by (band, mjd, expnum, ccdnum). A (expnum, ccdnum) pair that appears more than once
-    for a target is an error: it means two shards of the same exposure were given.
+    Shard attributes that are identical in every indexed shard (e.g. recipe, stamp mode, fit radius) are
+    copied to the bundles, together with `shard_set`, a digest of the shards merged. Rows are sorted by
+    (band, mjd, expnum, ccdnum). A (expnum, ccdnum) pair that appears more than once for a target is an error:
+    it means two shards of the same exposure were given.
     """
-    wanted = set(targets if names is None else names)
+    index = shards if isinstance(shards, ShardIndex) else index_shards(shards)
+    if len(index.recipes) > 1:
+        raise ValueError(f"Shards were staged with different recipes: {index.recipes}")
+    recipe = index.recipes[0] if index.recipes else ""
+    shared = index.shared_attrs
+    shard_set = index.digest
+
+    wanted = set(str(n) for n in (targets if names is None else names))
+    wanted &= set(index.names().tolist())
+    out_dir = pathlib.Path(out_dir)
+
+    written = {}
+    if not overwrite:
+        import h5py
+
+        for name in sorted(wanted):
+            path = out_dir / f"{name}.h5"
+            if path.exists():
+                try:
+                    with h5py.File(path, "r") as f:
+                        same = _as_str(f.attrs.get("shard_set", "")) == shard_set
+                except OSError:
+                    same = False
+                if same:
+                    written[name] = path
+        wanted -= set(written)
+
     per_target = {}
-    recipes = set()
-    shared = None
-    for sp in shard_paths:
-        shard = read_stampset(sp)
-        if len(shard) == 0:
-            continue
-        recipes.add(str(shard.attrs.get("recipe", "")))
-        common = {k: v for k, v in shard.attrs.items() if k not in _PER_SHARD_ATTRS}
-        shared = common if shared is None else {k: v for k, v in shared.items() if k in common and common[k] == v}
-        row_names = np.char.decode(shard.epochs["name"])
+    for sid, rows in index.rows_for(wanted).items():
+        part = read_stampset(index.shards[sid], rows=rows)
+        row_names = np.char.decode(part.epochs["name"])
         for name in (str(n) for n in np.unique(row_names)):
             if name in wanted:
-                per_target.setdefault(name, []).append(shard.select(row_names == name))
-    if len(recipes) > 1:
-        raise ValueError(f"Shards were staged with different recipes: {sorted(recipes)}")
-    recipe = recipes.pop() if recipes else ""
+                per_target.setdefault(name, []).append(part.select(row_names == name))
 
-    out_dir = pathlib.Path(out_dir)
-    written = {}
     for name, parts in per_target.items():
         merged = StampSet.concatenate(parts)
         order = np.lexsort((merged.epochs["ccdnum"], merged.epochs["expnum"], merged.epochs["mjd"],
@@ -284,7 +411,81 @@ def merge_shards(shard_paths, out_dir, targets, target_kind="sn", names=None):
             raise ValueError(f"Target {name} has duplicate (expnum, ccdnum) stamps; were shards of one "
                              "exposure given twice?")
         ra, dec = targets[name]
-        merged.attrs = dict(shared or {})
+        kind = target_kind.get(name, "sn") if isinstance(target_kind, dict) else target_kind
+        merged.attrs = dict(shared)
         written[name] = write_stampset(out_dir / f"{name}.h5", merged, "bundle", name=name, ra=float(ra),
-                                       dec=float(dec), target_kind=target_kind, recipe=recipe)
+                                       dec=float(dec), target_kind=kind, recipe=recipe, shard_set=shard_set)
     return written
+
+
+def _read_target_table(path):
+    """name -> (ra, dec) and name -> kind from a target list CSV (columns name, ra, dec, kind)."""
+    import csv
+
+    positions, kinds = {}, {}
+    with open(path, newline="") as f:
+        for rec in csv.DictReader(f):
+            positions[rec["name"]] = (float(rec["ra"]), float(rec["dec"]))
+            kinds[rec["name"]] = rec.get("kind", "sn") or "sn"
+    return positions, kinds
+
+
+def main(argv=None):
+    """`index`: scan a shard directory. `merge`: build bundles for all, or a slice, of the targets."""
+    import argparse
+    import time
+
+    parser = argparse.ArgumentParser(prog="python -m campari.decam.bundle", description=main.__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p_index = sub.add_parser("index", help="index the shards of a directory")
+    p_index.add_argument("--shards", required=True, help="directory holding shard_<expnum>.h5")
+    p_index.add_argument("--out", required=True, help="index file to write (.npz)")
+    p_merge = sub.add_parser("merge", help="build object bundles")
+    p_merge.add_argument("--index", required=True, help="index file from the index command")
+    p_merge.add_argument("--targets", required=True, nargs="+", help="target list(s), CSV with name, ra, dec, kind")
+    p_merge.add_argument("--out-dir", required=True)
+    p_merge.add_argument("--slice", default="0/1", help="i/n: this process handles chunks i, i+n, ... of the targets")
+    p_merge.add_argument("--chunk", type=int, default=25, help="targets read from the shards together")
+    p_merge.add_argument("--overwrite", action="store_true", help="rebuild bundles that are already up to date")
+    args = parser.parse_args(argv)
+
+    t0 = time.time()
+    if args.command == "index":
+        paths = sorted(pathlib.Path(args.shards).glob("shard_*.h5"))
+        index = index_shards(paths)
+        index.save(args.out)
+        print(f"indexed {len(index.shards)} shards with stamps (of {len(paths)} files), {len(index)} stamps, "
+              f"{len(index.names())} targets, recipes {index.recipes}, shard set {index.digest}, "
+              f"{time.time() - t0:.0f} s", flush=True)
+        return 0
+
+    index = ShardIndex.load(args.index)
+    positions, kinds = {}, {}
+    for path in args.targets:
+        pos, kind = _read_target_table(path)
+        clash = set(pos) & set(positions)
+        if clash:
+            raise SystemExit(f"{len(clash)} target names appear in more than one target list, e.g. {sorted(clash)[:3]}")
+        positions.update(pos)
+        kinds.update(kind)
+    present = set(index.names().tolist())
+    # Neighbouring targets fall on the same CCDs of the same exposures: order by sky cell so a chunk is local.
+    todo = sorted((n for n in positions if n in present),
+                  key=lambda n: (round(positions[n][1] / 0.15), positions[n][0]))
+    chunks = [todo[i:i + args.chunk] for i in range(0, len(todo), args.chunk)]
+    part, nparts = (int(x) for x in args.slice.split("/"))
+    mine = chunks[part::nparts]
+    done = 0
+    for k, chunk in enumerate(mine):
+        written = merge_shards(index, args.out_dir, positions, target_kind=kinds, names=chunk,
+                               overwrite=args.overwrite)
+        done += len(written)
+        print(f"chunk {k + 1}/{len(mine)}: {len(written)} bundles, total {done}, {time.time() - t0:.0f} s",
+              flush=True)
+    print(f"slice {args.slice}: {done} bundles for {sum(len(c) for c in mine)} targets with stamps "
+          f"({len(positions) - len(todo)} listed targets have no stamp), {time.time() - t0:.0f} s", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
