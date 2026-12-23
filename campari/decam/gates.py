@@ -1,7 +1,7 @@
 """Validation gates of the DECam scene-model fits: calibration stars, blank sky and injected fakes.
 
     python -m campari.decam.gates --fits <dir> --targets targets.csv [--stars targets_star.csv]
-        [--fake-truth <dir>] [--zpstars <dir>] [--out-dir <dir>]
+        [--fake-truth <dir>] [--zpstars <dir>] [--shards <dir>] [--out-dir <dir>]
 
 Only targets of kind "star", "blank" and "fake" are ever read. Fit files are opened by the name of such a target,
 never by listing the directory, so supernova outputs in the same directory are not touched.
@@ -12,6 +12,12 @@ Gates (Brout et al. 2019, arXiv:1811.02378; Sanchez et al. 2024, arXiv:2406.0504
 2. zero flux     pulls on blank positions and on fake epochs without light
 3. fakes         bias and pull width against magnitude and host surface brightness; covariance-weighted per object
 4. completeness  targets attempted, fitted, flagged and failed
+
+Diagnostics written beside the gates: where the 5-sigma star epochs come from (stars_outlier_breakdown), what
+epoch-quality cuts defined without any flux selection achieve on the stars (stars_quality_cuts, with --shards), how the
+outlier fraction depends on the error definition (stars_outlier_definitions), robust per-object statistics of the
+zero-flux light curves (zero_flux_object_summary) and fitted epochs whose chi2 shows an artefact in the pixels
+(zero_flux_bad_epochs; a single such anchor epoch offsets a whole light curve, so these fits should be redone).
 
 Every figure of merit is written with its uncertainty (bootstrap over objects) and a verdict:
 
@@ -66,6 +72,38 @@ FIT_COLUMNS = ("MJD", "NIGHT", "EXPNUM", "CCDNUM", "DETPOS", "band", "IN_WINDOW"
                "FLUXERR_SRC", "FLUXERR_HOST", "FLUXERR_ZP")
 TRUTH_USED = ("name", "expnum", "ccdnum", "inject", "status", "core_masked", "fluxcal", "fluxcal_cat", "donor_id",
               "host_sb_fluxcal", "host_sb_mag")
+CCD_SHAPE = (2048, 4096)            # x, y pixels of a DECam CCD
+# Expected chi2/pixel of a point source when the fit weights hold sky noise only: 1 + CHI2_SOURCE (SRC/FIT)^2
+# (photon noise) + CHI2_MODEL (flux/FIT)^2 (PSF model error). Fitted to the S1+C3 smoke-run stars.
+CHI2_SOURCE, CHI2_MODEL = 0.079, 2.4e-6
+BAD_EPOCH_CHI2 = 10.0               # chi2/pixel of a sky-dominated target that marks an artefact
+STAR_POSITION_TOLERANCE = 0.1       # arcsec between the forced and the Gaia position
+QUALITY_COLUMNS = ("EXPTIME", "SKY_LEVEL", "ASTRMS", "ZP_ERR", "ZP_NSTAR", "ZP_SCATTER", "PLVER", "XC", "YC")
+# An epoch is removed if any condition holds. None of them uses the flux of the target except through CHI2_RATIO,
+# which compares the goodness of fit with what that flux predicts.
+RECOMMENDED_CUT = (("ZP_SCATTER", ">", 0.04), ("ZP_ERR", ">", 0.005), ("FWHM", ">", 10.45), ("CHI2_RATIO", ">", 3.0))
+DEFAULT_CUTS = {
+    "none": (),
+    "ZP residual scatter > 0.04 mag": (("ZP_SCATTER", ">", 0.04),),
+    "zeropoint stars < 30": (("ZP_NSTAR", "<", 30),),
+    "zeropoint error > 0.005 mag": (("ZP_ERR", ">", 0.005),),
+    "seeing > 10.45 pixel (2.75 arcsec)": (("FWHM", ">", 10.45),),
+    "registration RMS > 0.08 arcsec": (("ASTRMS", ">", 0.08),),
+    "usable PSF fraction < 0.95": (("PSF_FRAC", "<", 0.95),),
+    "within 100 pixel of a CCD edge": (("EDGE_PX", "<", 100),),
+    "exposure < 15 s": (("EXPTIME", "<", 15),),
+    "chi2 ratio > 3": (("CHI2_RATIO", ">", 3.0),),
+    "chi2 ratio > 5": (("CHI2_RATIO", ">", 5.0),),
+    "recommended": RECOMMENDED_CUT,
+}
+BREAKDOWN = {"name": None, "EXPNUM": None, "DETPOS": None, "band": None, "season": None, "PLVER": None,
+             "sign": None,
+             "mag_cat": (0, 18.5, 20, 30), "FWHM": (0, 3, 4, 5, 6, 8, 10.45, 100), "EXPTIME": (0, 15, 100, 200, 1e4),
+             "ZP_SCATTER": (0, 0.012, 0.02, 0.04, 9), "ZP_NSTAR": (0, 30, 50, 70, 1e4),
+             "ZP_ERR": (0, 0.002, 0.005, 9), "ASTRMS": (0, 0.02, 0.05, 0.08, 9),
+             "SKY_LEVEL": (-1e9, 500, 1000, 3000, 5000, 1e9), "PSF_FRAC": (0, 0.95, 0.99, 0.999, 2),
+             "EDGE_PX": (-1e9, 100, 200, 500, 1e9), "CHI2_RATIO": (0, 1.5, 3, 5, 10, 1e12),
+             "POS_OFFSET": (-1, 0.02, 0.05, 0.1, 0.2, 1e9)}
 TRENDS = (("FWHM", "FWHM (pixel)"), ("AIRMASS", "airmass"), ("CCDNUM", "CCD number"), ("x", "CCD x (pixel)"),
           ("y", "CCD y (pixel)"), ("season", "observing season (start year)"),
           ("SKY_FIT", "fitted sky offset (ADU/pixel)"))
@@ -91,7 +129,8 @@ def read_targets(paths, stars=None):
     table = pd.concat([pd.read_csv(p, usecols=["name", "kind"], dtype=str) for p in paths], ignore_index=True)
     if stars is not None:
         wanted = {"name", "kind", "fgcm_id", "default_use", *(f"mag_{b}" for b in BANDS),
-                  *(f"magerr_{b}" for b in BANDS)}
+                  *(f"magerr_{b}" for b in BANDS), "ra", "dec", "gaia_ra", "gaia_dec", "gaia_ref_epoch", "pmra",
+                  "pmdec"}
         cat = pd.read_csv(stars, usecols=lambda c: c in wanted, dtype={"name": str, "fgcm_id": str, "kind": str})
         if "kind" not in cat:
             cat["kind"] = "star"
@@ -172,6 +211,77 @@ def read_zpstars(directory):
         raise FileNotFoundError(f"No zpstars_*.parquet below {directory}")
     columns = ["survey", "ref_id", "expnum", "detpos", "gi", "gray_term", "x", "y"]
     return pd.concat([pd.read_parquet(p, columns=columns) for p in paths], ignore_index=True)
+
+
+def read_epoch_quality(directory, names):
+    """Per (target, exposure, CCD) observing conditions of the named targets, from the exposure shards.
+
+    Reads /epochs and the per-CCD ledger attribute of every shard_<expnum>.h5 below a directory; no pixels.
+    """
+    import h5py
+
+    paths = sorted(pathlib.Path(directory).rglob("shard_*.h5"))
+    if not paths:
+        raise FileNotFoundError(f"No shard_*.h5 below {directory}")
+    wanted = np.array(sorted(n.encode() for n in names))
+    parts = []
+    for path in paths:
+        with h5py.File(path, "r") as f:
+            epochs = f["epochs"][()]
+            ledger = json.loads(f.attrs.get("ledger", "{}")).get("ccds", {})
+        epochs = epochs[np.isin(epochs["name"], wanted)]
+        if not len(epochs):
+            continue
+        ccd = [ledger.get(d.decode(), {}) for d in epochs["detpos"]]
+        parts.append(pd.DataFrame({
+            "name": np.char.decode(epochs["name"]), "EXPNUM": epochs["expnum"].astype(int),
+            "CCDNUM": epochs["ccdnum"].astype(int), "EXPTIME": epochs["exptime"].astype(float),
+            "SKY_LEVEL": epochs["sky_level"].astype(float), "ASTRMS": epochs["astrms"].astype(float),
+            "ZP_ERR": epochs["zp_err"].astype(float), "ZP_NSTAR": epochs["zp_nstar"].astype(float),
+            "ZP_SCATTER": [float(c.get("zp_scatter", np.nan)) for c in ccd],
+            "PLVER": np.char.decode(epochs["plver"]), "XC": epochs["xc"].astype(float),
+            "YC": epochs["yc"].astype(float)}))
+    if not parts:
+        return pd.DataFrame(columns=["name", "EXPNUM", "CCDNUM", *QUALITY_COLUMNS])
+    return pd.concat(parts, ignore_index=True).drop_duplicates(["name", "EXPNUM", "CCDNUM"])
+
+
+def position_offset(records):
+    """Distance (arcsec) between the forced position of a star and its Gaia position at the date of each epoch.
+
+    NaN for targets without a Gaia counterpart. The forced position is the ra, dec of the star list.
+    """
+    needed = ["ra", "dec", "gaia_ra", "gaia_dec", "gaia_ref_epoch", "pmra", "pmdec"]
+    if not set(needed) <= set(records.columns):
+        return np.full(len(records), np.nan)
+    v = {c: pd.to_numeric(records[c], errors="coerce").to_numpy(float) for c in needed}
+    years = 2000.0 + (records["MJD"].to_numpy(float) - 51544.5) / 365.25 - v["gaia_ref_epoch"]
+    east = ((v["gaia_ra"] - v["ra"]) * 3600 * np.cos(np.radians(v["dec"]))
+            + np.nan_to_num(v["pmra"]) / 1000 * np.nan_to_num(years))
+    north = (v["gaia_dec"] - v["dec"]) * 3600 + np.nan_to_num(v["pmdec"]) / 1000 * np.nan_to_num(years)
+    return np.hypot(east, north)
+
+
+def add_quality(records, quality=None):
+    """Columns that epoch-quality cuts act on: chi2 per pixel and its ratio to expectation, and shard metadata."""
+    out = records.copy()
+    if quality is not None:
+        out = out.drop(columns=[c for c in QUALITY_COLUMNS if c in out])
+        out = out.merge(quality, on=["name", "EXPNUM", "CCDNUM"], how="left")
+    for column in QUALITY_COLUMNS:
+        if column not in out:
+            out[column] = np.nan
+    with np.errstate(invalid="ignore", divide="ignore"):
+        fit = out["FLUXERR_FIT"].to_numpy(float)
+        flux = np.clip(np.nan_to_num(out["FLUXCAL"].to_numpy(float)), 0, None)
+        source = np.nan_to_num((out["FLUXERR_SRC"].to_numpy(float) / fit) ** 2)
+        model = np.nan_to_num((flux / fit) ** 2)
+        out["CHI2_DOF"] = out["CHI2"].to_numpy(float) / out["NPIX"].to_numpy(float)
+        out["CHI2_RATIO"] = out["CHI2_DOF"] / (1 + CHI2_SOURCE * source + CHI2_MODEL * model)
+    x, y = out["XC"].to_numpy(float), out["YC"].to_numpy(float)
+    out["EDGE_PX"] = np.minimum.reduce([x, CCD_SHAPE[0] - 1 - x, y, CCD_SHAPE[1] - 1 - y])
+    out["POS_OFFSET"] = position_offset(out)
+    return out
 
 
 def add_gray_terms(records, zpstars):
@@ -261,8 +371,8 @@ def assemble(records, targets, truth=None, zpstars=None):
     return records, notes
 
 
-def load(fits_dir, targets, stars=None, fake_truth=None, zpstars=None, bands=BANDS):
-    """Everything the gates need. targets and stars are csv paths; fake_truth and zpstars directories."""
+def load(fits_dir, targets, stars=None, fake_truth=None, zpstars=None, bands=BANDS, shards=None):
+    """Everything the gates need. targets and stars are csv paths; fake_truth, zpstars and shards directories."""
     table = read_targets(targets, stars)
     records, status, covariances = read_fits(fits_dir, table, bands)
     truth = None
@@ -270,6 +380,8 @@ def load(fits_dir, targets, stars=None, fake_truth=None, zpstars=None, bands=BAN
         truth = read_truth(fake_truth, set(table.loc[table["kind"] == "fake", "name"]))
     zp = read_zpstars(zpstars) if zpstars is not None else None
     records, notes = assemble(records, table, truth, zp)
+    quality = read_epoch_quality(shards, set(records["name"])) if shards is not None else None
+    records = add_quality(records, quality)
     if truth is not None:
         counts = truth["status"].value_counts().to_dict()
         notes.append(f"truth status counts (all rows of the listed fakes): {counts}")
@@ -366,13 +478,14 @@ def error_at_flux(records, flux, group):
 # ----------------------------------------------------------------------------------------------------
 # Gate 1: stars treated as supernovae
 # ----------------------------------------------------------------------------------------------------
-def _star_residuals(flux, variance, group, n_groups, floor):
+def _star_residuals(flux, variance, group, n_groups, floor, median=None):
     """Fractional residuals from each star's weighted mean and their pulls, for an added floor (fraction).
 
     flux and variance are divided by the star's median flux beforehand.
     """
     v = variance + floor ** 2
-    median = pd.Series(flux).groupby(group).median().to_numpy()
+    if median is None:
+        median = _group_median(flux, group)
     used = np.abs(flux - median[group]) < CLIP * np.sqrt(v)
     weight = np.where(used, 1 / v, 0.0)
     total = np.bincount(group, weight, n_groups)
@@ -389,14 +502,19 @@ def _star_residuals(flux, variance, group, n_groups, floor):
     return residual, pull, mean
 
 
+def _group_median(values, group):
+    return pd.Series(values).groupby(group).median().to_numpy()
+
+
 def solve_floor(flux, variance, group, n_groups):
     """Smallest added scatter (fraction of the flux) that brings the robust pull width to 1. 0 if already <= 1."""
     def width(s):
-        pull = _star_residuals(flux, variance, group, n_groups, s)[1]
+        pull = _star_residuals(flux, variance, group, n_groups, s, median)[1]
         return MADN * np.median(np.abs(pull[np.isfinite(pull)]))
 
     if len(flux) == 0:
         return np.nan
+    median = _group_median(flux, group)          # the same for every trial floor
     if width(0.0) <= 1:
         return 0.0
     low, high = 0.0, 1.0
@@ -604,6 +722,197 @@ def _season(mjd):
 
 
 # ----------------------------------------------------------------------------------------------------
+# Where the star outliers come from
+# ----------------------------------------------------------------------------------------------------
+def apply_cut(records, conditions):
+    """Boolean array, True for epochs that any (column, "<" or ">", threshold) condition removes.
+
+    A condition on a column that is missing or NaN removes nothing.
+    """
+    removed = np.zeros(len(records), bool)
+    for column, operator, threshold in conditions:
+        if column not in records:
+            continue
+        values = records[column].to_numpy(float)
+        with np.errstate(invalid="ignore"):
+            removed |= values > threshold if operator == ">" else values < threshold
+    return removed
+
+
+def selected_stars(records):
+    """True for epochs of stars whose forced position is a Gaia position to within STAR_POSITION_TOLERANCE.
+
+    A catalogue criterion, independent of the fits. Everything is kept when there is no astrometry at all.
+    """
+    offset = records["POS_OFFSET"] if "POS_OFFSET" in records else pd.Series(np.nan, index=records.index)
+    if not offset.notna().any():
+        return np.ones(len(records), bool)
+    worst = offset.fillna(np.inf).groupby(records["name"]).transform("max")
+    return (worst <= STAR_POSITION_TOLERANCE).to_numpy()
+
+
+def _fraction(flag, objects, n_boot, seed):
+    flag = np.asarray(flag, float)
+    value = float(flag.mean()) if len(flag) else np.nan
+    return value, bootstrap(objects, lambda i: flag[i].mean(), n_boot, seed)
+
+
+def quality_cuts(records, cuts=None, n_boot=100, seed=0):
+    """What each epoch-quality cut removes from the star epochs and what remains: outliers, floor and offset.
+
+    One row per cut, star set ("all" or "selected", see selected_stars) and band ("all" for the outliers only).
+    """
+    cuts = DEFAULT_CUTS if cuts is None else cuts
+    stars = records[(records["kind"] == "star") & records["default_use"].astype(bool) & usable(records)]
+    stars = stars.reset_index(drop=True)
+    rows = []
+    if not len(stars):
+        return pd.DataFrame(rows)
+    for star_set, chosen in (("all", np.ones(len(stars), bool)), ("selected", selected_stars(stars))):
+        base = stars[chosen].reset_index(drop=True)
+        for label, conditions in cuts.items():
+            if any(c not in base or not base[c].notna().any() for c, _, _ in conditions):
+                continue
+            removed = apply_cut(base, conditions)
+            result = gate_stars(base[~removed], max(n_boot // 4, 20), seed)
+            epochs, floor, offset = result["epochs"], result["floor"], result["offset"]
+            for band in (*BANDS, "all"):
+                in_band = base["band"] == band if band != "all" else np.ones(len(base), bool)
+                part = epochs[epochs["band"] == band] if band != "all" else epochs
+                if not len(part):
+                    continue
+                out = np.abs(part["pull"].to_numpy(float)) >= CLIP
+                value, error = _fraction(out, part["name"], n_boot, seed)
+                row = {"cut": label, "stars": star_set, "band": band, "n_before": int(in_band.sum()),
+                       "n_after": len(part), "frac_removed": float(removed[in_band].mean()),
+                       "n_outliers": int(out.sum()), "outlier_frac": value, "outlier_frac_err": error,
+                       "n_stars": int(part["name"].nunique())}
+                if band != "all":
+                    # Either table is empty, without columns, when no star has what it needs.
+                    for name, table, label_bin, columns in (
+                            ("floor", floor, "bright", ("floor_mmag", "floor_err_mmag")),
+                            ("offset", offset, "all", ("offset_mmag", "err_mmag"))):
+                        if len(table):
+                            table = table[(table["band"] == band) & (table["bin"] == label_bin)]
+                        row[f"{name}_mmag"] = table[columns[0]].iloc[0] if len(table) else np.nan
+                        row[f"{name}_err_mmag"] = table[columns[1]].iloc[0] if len(table) else np.nan
+                rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def outlier_definitions(records, epochs, floors, n_boot=100, seed=0):
+    """Fraction of 5-sigma star epochs for three error floors, by magnitude class and star set.
+
+    none    FLUXCALERR only
+    bright  the floor fitted to the bright stars of the band, added to every star
+    bin     the floor fitted in each star's magnitude bin (the one the gate uses)
+    """
+    if not len(epochs):
+        return pd.DataFrame()
+    stars = records[(records["kind"] == "star") & usable(records)]
+    info = stars[["name", "band", "EXPNUM", "CCDNUM", "FLUXCAL", "FLUXERR_FIT", "FLUXERR_SRC", "FLUXERR_HOST"]]
+    table = epochs.merge(info, on=["name", "band", "EXPNUM", "CCDNUM"], how="left")
+    median = table.groupby(["name", "band"])["FLUXCAL"].transform("median").to_numpy()
+    group = table["name"].astype(str) + "|" + table["band"].astype(str)
+    variance = error_at_flux(table, median, group) / median ** 2
+    codes = pd.factorize(group)[0]
+    bright = floors[floors["bin"] == "bright"].set_index("band")["floor_mmag"]
+    floor = np.nan_to_num(table["band"].map(bright).to_numpy(float)) / MMAG
+    flux = table["FLUXCAL"].to_numpy(float) / median
+    pulls = {"none": table["pull_stat"].to_numpy(float),
+             "bright": _star_residuals(flux, variance, codes, codes.max() + 1, floor)[1],
+             "bin": table["pull"].to_numpy(float)}
+    selected = set(records.loc[(records["kind"] == "star"), "name"][
+        selected_stars(records[records["kind"] == "star"])])
+    mag = table["mag_cat"].to_numpy(float)
+    classes = {"all": np.ones(len(table), bool), "bright (<18.5)": mag < BRIGHT_STAR_MAG,
+               "middle (18.5-20)": (mag >= BRIGHT_STAR_MAG) & (mag < 20), "faint (>=20)": mag >= 20}
+    rows = []
+    for star_set in ("all", "selected"):
+        in_set = np.ones(len(table), bool) if star_set == "all" else table["name"].isin(selected).to_numpy()
+        for definition, pull in pulls.items():
+            for label, use in classes.items():
+                part = in_set & use
+                if not part.any():
+                    continue
+                out = np.abs(pull[part]) >= CLIP
+                value, error = _fraction(out, table["name"].to_numpy()[part], n_boot, seed)
+                rows.append({"stars": star_set, "floor": definition, "magnitude": label, "n": int(part.sum()),
+                             "n_outliers": int(out.sum()), "outlier_frac": value, "outlier_frac_err": error})
+    return pd.DataFrame(rows)
+
+
+def outlier_breakdown(records, epochs, n_boot=100, seed=0, top=20):
+    """5-sigma star epochs by star, exposure, CCD, observing conditions, fit quality and sign.
+
+    For star names and exposures only the `top` values with the most outliers are listed.
+    """
+    if not len(epochs):
+        return pd.DataFrame()
+    key = ["name", "band", "EXPNUM", "CCDNUM"]
+    info = records.drop(columns=[c for c in epochs.columns if c in records and c not in key])
+    table = epochs.merge(info, on=key, how="left")
+    table["season"] = _season(table["MJD"])
+    table["sign"] = np.where(table["resid_mmag"] > 0, "too bright", "too faint")
+    out = (np.abs(table["pull"].to_numpy(float)) >= CLIP)
+    rows = []
+    for variable, edges in BREAKDOWN.items():
+        if variable not in table or not table[variable].notna().any():
+            continue
+        values = table[variable]
+        if edges is not None:
+            values = pd.cut(values.astype(float), edges)
+        counts = pd.DataFrame({"value": values, "out": out}).groupby("value", observed=True)["out"].agg(
+            ["sum", "size"])
+        if variable in ("name", "EXPNUM"):
+            counts = counts[counts["sum"] > 0].sort_values("sum", ascending=False).head(top)
+        if variable == "sign":                   # the split of the outliers, not a rate
+            counts["size"] = int(out.sum())
+        for value, row in counts.iterrows():
+            use = (values == value).to_numpy()
+            fraction = row["sum"] / row["size"] if row["size"] else np.nan
+            error = np.nan if variable in ("name", "sign") else _fraction(out[use], table["name"].to_numpy()[use],
+                                                                         n_boot, seed)[1]
+            rows.append({"variable": variable, "value": str(value), "n": int(row["size"]),
+                         "n_outliers": int(row["sum"]), "outlier_frac": float(fraction), "outlier_frac_err": error})
+    return pd.DataFrame(rows)
+
+
+def bad_epochs(records, threshold=BAD_EPOCH_CHI2):
+    """Fitted epochs of blank positions and fakes, anchors included, with chi2 per pixel above the threshold."""
+    sel = records[records["kind"].isin(["blank", "fake"])]
+    chi2 = sel["CHI2"].to_numpy(float) / sel["NPIX"].to_numpy(float)
+    out = sel.assign(chi2_dof=chi2)[chi2 > threshold]
+    return out[["name", "band", "EXPNUM", "CCDNUM", "MJD", "IN_WINDOW", "chi2_dof"]].reset_index(drop=True)
+
+
+def object_summary(objects, n_boot=200, seed=0):
+    """Per band: RMS of the per-light-curve pull, its robust width, and the RMS without |pull| >= CLIP."""
+    rows = []
+    for band in (*BANDS, "all"):
+        part = objects if band == "all" else objects[objects["band"] == band]
+        if not len(part):
+            continue
+        pull, names = part["pull"].to_numpy(float), part["name"].to_numpy()
+        keep = np.abs(pull) < CLIP
+
+        def width(i):
+            return MADN * np.median(np.abs(pull[i]))
+
+        def clipped(i):
+            v = pull[i][keep[i]]
+            return np.sqrt(np.mean(v ** 2)) if len(v) else np.nan
+
+        every = np.arange(len(part))
+        rows.append({"band": band, "n": len(part), "n_objects": int(part["name"].nunique()),
+                     "rms": float(np.sqrt(np.mean(pull ** 2))), "width": float(width(every)),
+                     "width_err": bootstrap(names, width, n_boot, seed), "rms_clipped": float(clipped(every)),
+                     "rms_clipped_err": bootstrap(names, clipped, n_boot, seed), "n_clipped": int((~keep).sum()),
+                     "clipped": " ".join(f"{n}:{b}" for n, b in zip(names[~keep], part["band"][~keep]))})
+    return pd.DataFrame(rows)
+
+
+# ----------------------------------------------------------------------------------------------------
 # Gate 2: true flux zero
 # ----------------------------------------------------------------------------------------------------
 def _host_sb(records):
@@ -672,8 +981,21 @@ def gate_zero_flux(records, covariances=None, n_boot=200, seed=0):
             error = bootstrap(part["name"], lambda i: np.sqrt(np.mean(pulls[i] ** 2)), n_boot, seed)
             lines.append(gate_line("zero_flux", f"{band} RMS of per-object covariance-weighted mean-flux pull", rms,
                                    error, np.nan, "info", len(part), part["name"].nunique()))
+    robust = object_summary(objects, n_boot, seed) if len(objects) else pd.DataFrame()
+    for row in robust.to_dict("records"):
+        lines.append(gate_line("zero_flux", f"{row['band']} robust width of per-object mean-flux pull", row["width"],
+                               row["width_err"], np.nan, "info", row["n"], row["n_objects"]))
+        lines.append(gate_line(
+            "zero_flux", f"{row['band']} RMS of per-object mean-flux pull without |pull| >= 5 ({row['n_clipped']} "
+            "clipped)", row["rms_clipped"], row["rms_clipped_err"], np.nan, "info", row["n"], row["n_objects"]))
+    bad = bad_epochs(records)
+    if len(bad):
+        fits = len(bad[["name", "band"]].drop_duplicates())
+        lines.append(gate_line("zero_flux", f"all blank and fake epochs with chi2/pixel > {BAD_EPOCH_CHI2:g}, in "
+                               f"{fits} light curves", len(bad), np.sqrt(len(bad)), np.nan, "info", len(bad),
+                               bad["name"].nunique()))
     return {"pull": pd.DataFrame(rows), "host": pd.DataFrame(host_rows), "object": objects, "epochs": sel,
-            "lines": lines}
+            "object_summary": robust, "bad_epochs": bad, "lines": lines}
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -1071,10 +1393,20 @@ def _fake_figure(table, x, y, yerr, targets, zero, xlabel, ylabel, path, made):
 # ----------------------------------------------------------------------------------------------------
 # Driver
 # ----------------------------------------------------------------------------------------------------
-def run_gates(data, n_boot=200, seed=0):
-    """All gates on loaded Data. Returns {gate: dict of tables and "lines"}."""
+def run_gates(data, n_boot=200, seed=0, cuts=True):
+    """All gates on loaded Data. Returns {gate: dict of tables and "lines"}.
+
+    cuts : also evaluate DEFAULT_CUTS on the stars (reruns gate 1 once per cut)
+    """
     records = data.records
-    return {"stars": gate_stars(records, n_boot, seed),
+    if "CHI2_RATIO" not in records:
+        records = add_quality(records)
+    stars = gate_stars(records, n_boot, seed)
+    stars["outlier_breakdown"] = outlier_breakdown(records, stars["epochs"], min(n_boot, 100), seed)
+    stars["outlier_definitions"] = outlier_definitions(records, stars["epochs"], stars["floor"], min(n_boot, 100), seed)
+    if cuts:
+        stars["quality_cuts"] = quality_cuts(records, n_boot=min(n_boot, 100), seed=seed)
+    return {"stars": stars,
             "zero_flux": gate_zero_flux(records, data.covariances, n_boot, seed),
             "fakes": gate_fakes(records, data.covariances, n_boot, seed),
             "completeness": gate_completeness(data.status, records)}
@@ -1135,6 +1467,8 @@ def main(argv=None):
     parser.add_argument("--stars", help="star list with catalogue magnitudes")
     parser.add_argument("--fake-truth", help="directory holding faketruth_<expnum>.parquet")
     parser.add_argument("--zpstars", help="directory holding zpstars_<expnum>.parquet (gray terms)")
+    parser.add_argument("--shards", help="directory of shard_<expnum>.h5 (observing conditions for quality cuts)")
+    parser.add_argument("--no-cuts", action="store_true", help="skip the epoch-quality cut table")
     parser.add_argument("--out-dir", help="default <fits>/gates")
     parser.add_argument("--bands", default="griz")
     parser.add_argument("--n-boot", type=int, default=200)
@@ -1142,11 +1476,11 @@ def main(argv=None):
     parser.add_argument("--no-figures", action="store_true")
     args = parser.parse_args(argv)
 
-    data = load(args.fits, args.targets, args.stars, args.fake_truth, args.zpstars, tuple(args.bands))
+    data = load(args.fits, args.targets, args.stars, args.fake_truth, args.zpstars, tuple(args.bands), args.shards)
     if not len(data.records):
         print(f"no fitted stars, blanks or fakes in {args.fits}")
         return 1
-    results = run_gates(data, args.n_boot, args.seed)
+    results = run_gates(data, args.n_boot, args.seed, cuts=not args.no_cuts)
     out_dir = pathlib.Path(args.out_dir) if args.out_dir else pathlib.Path(args.fits) / "gates"
     write_results(data, results, out_dir, figures=not args.no_figures)
     print((out_dir / "gates_summary.txt").read_text())

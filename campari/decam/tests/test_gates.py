@@ -334,3 +334,77 @@ def test_cli_reads_only_listed_non_supernova_targets(tmp_path, capsys):
     for name in ("stars_floor_offset.png", "zero_flux_pull.png", "fakes_bias_mag.png", "completeness_epochs.png"):
         assert (out / name).stat().st_size > 0
     assert len(pd.read_parquet(out / "gates_summary.parquet")) == len(pd.read_csv(out / "gates_summary.csv"))
+
+
+def quality_shard(path, names, expnum, zp_scatter, fwhm=4.0):
+    from campari.decam.bundle import EPOCH_DTYPE
+    import h5py
+
+    epochs = np.zeros(len(names), dtype=EPOCH_DTYPE)
+    epochs["name"], epochs["expnum"], epochs["ccdnum"], epochs["detpos"] = names, expnum, 35, "N4"
+    epochs["xc"], epochs["yc"], epochs["exptime"], epochs["fwhm_px"] = 1000, 2000, 90, fwhm
+    with h5py.File(path, "w") as f:
+        f["epochs"] = epochs
+        f.attrs["ledger"] = json.dumps({"ccds": {"N4": {"zp_scatter": zp_scatter}}})
+
+
+def test_quality_cut_removes_the_bad_exposure(tmp_path):
+    records = make_stars(n_star=20)
+    bad = records["EXPNUM"] == 1003
+    records.loc[bad, "FLUXCAL"] *= 1.4
+    names = sorted(set(records["name"]))
+    for expnum in sorted(set(records["EXPNUM"])):
+        quality_shard(tmp_path / f"shard_{expnum}.h5", names + ["1234567"], expnum, 0.08 if expnum == 1003 else 0.01)
+    quality = gates.read_epoch_quality(tmp_path, set(names))
+    assert "1234567" not in set(quality["name"]) and len(quality) == len(records)
+    records = gates.add_quality(records, quality)
+    table = gates.quality_cuts(records, {"none": (), "scatter": (("ZP_SCATTER", ">", 0.04),)}, n_boot=20)
+    table = table[(table["stars"] == "all") & (table["band"] == "all")].set_index("cut")
+    assert table.loc["none", "n_outliers"] >= bad.sum() / 2
+    assert table.loc["scatter", "n_outliers"] == 0
+    assert table.loc["scatter", "frac_removed"] == pytest.approx(1 / 40)
+
+    result = gates.gate_stars(records, 20)
+    broken = gates.outlier_breakdown(records, result["epochs"], n_boot=20)
+    worst = broken[broken["variable"] == "EXPNUM"].iloc[0]
+    assert worst["value"] == "1003" and worst["n_outliers"] >= bad.sum() / 2
+    definitions = gates.outlier_definitions(records, result["epochs"], result["floor"], n_boot=20)
+    every = definitions[(definitions["magnitude"] == "all") & (definitions["stars"] == "all")].set_index("floor")
+    assert every.loc["none", "n_outliers"] >= every.loc["bin", "n_outliers"]
+
+
+def test_star_selection_by_gaia_offset():
+    records = make_stars(n_star=8)
+    for column in ("ra", "gaia_ra", "dec", "gaia_dec", "pmra", "pmdec"):
+        records[column] = 0.0
+    records["gaia_ref_epoch"] = 2016.0
+    records.loc[records["name"] == "STAR_1", "gaia_dec"] = 0.5 / 3600          # 0.5 arcsec from the forced position
+    records.loc[records["name"] == "STAR_2", "gaia_ra"] = np.nan              # no Gaia counterpart
+    records.loc[records["name"] == "STAR_3", "pmra"] = 100.0                  # 0.1 arcsec per year
+    records = gates.add_quality(records)
+    kept = set(records.loc[gates.selected_stars(records), "name"])
+    assert kept == {f"STAR_{k}" for k in (0, 4, 5, 6, 7)}
+    assert records.loc[records["name"] == "STAR_1", "POS_OFFSET"].median() == pytest.approx(0.5)
+
+
+def test_one_bad_light_curve_is_clipped_and_its_artefact_epoch_listed():
+    records = make_zero(n=100)
+    one = records["name"] == "blank_1"
+    records.loc[one, "FLUXCAL"] += 30.0
+    records.loc[records.index[one][3], "CHI2"] = 1e5
+    result = gates.gate_zero_flux(records, n_boot=50)
+    row = result["object_summary"].set_index("band").loc["all"]
+    assert row["rms"] > 1.5 and row["n_clipped"] == 1 and row["clipped"] == "blank_1:r"
+    within(row["rms_clipped"], row["rms_clipped_err"], 1.0)
+    within(row["width"], row["width_err"], 1.0)
+    assert list(result["bad_epochs"]["name"]) == ["blank_1"]
+
+
+def test_chi2_ratio_allows_for_the_flux():
+    rows = fit_rows("S", np.array([1e5, 10.0]), 10.0)
+    rows["CHI2"], rows["NPIX"] = [100 * (1 + gates.CHI2_MODEL * 1e8), 1000.0], 100
+    rows["FLUXERR_SRC"] = 0.0
+    out = gates.add_quality(rows)
+    assert out["CHI2_RATIO"].iloc[0] == pytest.approx(1.0)
+    assert out["CHI2_RATIO"].iloc[1] == pytest.approx(10.0, rel=1e-3)
+    assert list(gates.apply_cut(out, gates.RECOMMENDED_CUT)) == [False, True]
