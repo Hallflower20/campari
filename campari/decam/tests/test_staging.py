@@ -92,8 +92,8 @@ def test_cut_stamp_indexing_and_edges():
 @pytest.mark.parametrize("size,fwhm,fits_in", [(51, 4.5, True), (81, 9.0, True), (101, 12.5, False)])
 def test_resized_grid_renders_the_same_stamp(tmp_path, size, fwhm, fits_in):
     model = write_psf(tmp_path / "t.psf", fwhm=fwhm, size=size)
-    assert staging.grid_fits(model, 65, "trunc2.5") == fits_in
-    assert staging.grid_fits(model, 65, "clip") == (size <= 65)
+    assert staging.grid_fits(size, model, 65, "trunc2.5") == fits_in
+    assert staging.grid_fits(size, model, 65, "clip") == (size <= 65)
     if not fits_in:
         return
     x, y = 703.3, 1208.9
@@ -172,6 +172,7 @@ def test_psf_training_falls_back_to_adapted_cuts(monkeypatch, tmp_path):
             raise staging.CCDRefused("psf_failed", "no star accepted")
         return "model", "path", {}
 
+    monkeypatch.setattr(staging, "refuse_broad_psf", lambda *args: None)
     monkeypatch.setattr(staging, "fit_psf", fit)
     monkeypatch.setattr(staging, "detect_sources", lambda *args: vignettes.append(args[3]) or ("new", None))
     model, _, _, selection = staging.train_psf("im", "ldac", 55, table, refs, tmp_path, staging.Recipe(), "sfft")
@@ -179,6 +180,63 @@ def test_psf_training_falls_back_to_adapted_cuts(monkeypatch, tmp_path):
     (tmp_path / "b").mkdir()
     staging.train_psf("im", "ldac", 55, star_catalogue(9.0)[0], refs, tmp_path / "b", staging.Recipe(), "sfft")
     assert len(vignettes) == 1 and vignettes[0] >= 76        # small cut-outs are made again
+
+
+def test_broad_psf_is_refused_before_the_full_fit(monkeypatch, tmp_path):
+    from decam_cosmology.calibration import psf
+
+    built = []
+
+    def build(fwhm):
+        def build_psf(catalogue, output, **options):
+            built.append(options["degree"])
+            write_psf(output, fwhm=fwhm)
+            return output
+        return build_psf
+
+    def full_fit(*args):
+        built.append("full")
+        return "model", "path", {}
+
+    monkeypatch.setattr(staging, "training_set", lambda ldac, rows, path: path)
+    monkeypatch.setattr(staging, "find_executable", lambda *names: "psfex")
+    monkeypatch.setattr(staging, "fit_psf", full_fit)
+    monkeypatch.setattr(staging, "detect_sources", lambda *args: ("new", None))
+    for k, (stellar, psf_fwhm, expected) in enumerate([(15.0, 15.2, [0, 0]), (12.5, 11.0, [0, "full"]),
+                                                       (4.5, 5.0, ["full"])]):
+        built.clear()
+        monkeypatch.setattr(psf, "build_psf", build(psf_fwhm))
+        (tmp_path / str(k)).mkdir()
+        args = ("im", "ldac", 55, *star_catalogue(stellar), tmp_path / str(k), staging.Recipe(), "sfft")
+        if "full" in expected:
+            staging.train_psf(*args)
+        else:
+            with pytest.raises(staging.CCDRefused, match="PSF_FWHM 15.2") as stop:
+                staging.train_psf(*args)
+            assert stop.value.status == "psf_too_broad"
+            expected = [0]                      # the adapted cuts were in use already: no second attempt
+        assert built == expected
+
+
+def test_registration_failures(monkeypatch):
+    """Too few stars refuse the CCD; any other error of the package stops the exposure."""
+    from decam_cosmology.calibration import astrometry
+
+    config, gaia = staging.Recipe().config(), pd.DataFrame({"ra": [1.0], "dec": [1.0]})
+
+    def failing(message):
+        def register(*args, **kwargs):
+            raise ValueError(message)
+        return register
+
+    for message in ("Only 7 matched stars after 3-sigma clipping (need 8)", "Only 3 matched reference stars (need 8)"):
+        monkeypatch.setattr(astrometry, "register_ccd_catalog", failing(message))
+        with pytest.raises(staging.CCDRefused, match=message.split("(")[0]) as stop:
+            staging.register(None, None, gaia, None, None, config)
+        assert stop.value.status == "astrometry_failed"
+    monkeypatch.setattr(astrometry, "register_ccd_catalog", failing("operands could not be broadcast together"))
+    with pytest.raises(ValueError, match="broadcast"):
+        staging.register(None, None, gaia, None, None, config)
 
 
 def test_pysex_loads_without_the_sfft_package():
@@ -331,6 +389,45 @@ def test_stage_exposure(exposure, catalogues, tmp_path):
     assert merged["stamp_mode"] == "trunc2.5" and merged["recipe"] == staging.Recipe().id
 
 
+def test_failed_registration_costs_one_ccd(exposure, catalogues, tmp_path, monkeypatch):
+    from decam_cosmology.calibration import astrometry
+
+    def fit_transform(*args, **kwargs):
+        raise ValueError("Only 7 matched stars after 3-sigma clipping (need 8)")
+
+    # Every fit inside the package fails; the one after its wide search is not caught there.
+    monkeypatch.setattr(astrometry, "fit_transform", fit_transform)
+    ledger = staging.stage_exposure(exposure, exposure["targets"], tmp_path / "s.h5", tmpdir=tmp_path)
+    assert ledger["ccds"]["N10"]["status"] == "astrometry_failed"
+    assert "Only 7 matched stars" in ledger["ccds"]["N10"]["reason"]
+    assert ledger["ccds"]["N11"]["status"] == "mask_refused"      # the exposure went on
+    assert len(bundle.read_stampset(tmp_path / "s.h5")) == 0
+
+
+def test_unknown_mask_version_refuses_the_ccd(exposure, catalogues, tmp_path, monkeypatch):
+    from decam_cosmology.pixels import masks
+
+    def unknown(plver):
+        raise masks.UnknownMaskConvention(f"Mask version {plver!r} is neither")
+
+    monkeypatch.setattr(masks, "mask_convention", unknown)
+    ledger = staging.stage_exposure(exposure, exposure["targets"], tmp_path / "s.h5", tmpdir=tmp_path,
+                                    detectors=["N10"])
+    assert ledger["ccds"]["N10"]["status"] == "no_mask" and "Mask version" in ledger["ccds"]["N10"]["reason"]
+
+
+def test_incomplete_catalogue_stops_the_exposure(exposure, catalogues, tmp_path, monkeypatch):
+    from decam_cosmology.calibration import catalogs
+
+    def missing(*args, **kwargs):
+        raise catalogs.CalibrationUnavailable("Incomplete local catalog; missing x.parquet")
+
+    monkeypatch.setattr(catalogs, "references", missing)
+    with pytest.raises(catalogs.CalibrationUnavailable):
+        staging.stage_exposure(exposure, exposure["targets"], tmp_path / "s.h5", tmpdir=tmp_path, detectors=["N10"])
+    assert not (tmp_path / "s.h5").exists()
+
+
 def test_zeropoint_failure_keeps_the_stamps(exposure, catalogues, tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise zpt.ZeropointFailed("too few standards")
@@ -360,18 +457,19 @@ def command_line(tmp_path, monkeypatch):
         "dq_path": "d"}))
     done = []
 
-    def fake(exposure, targets, out_path, recipe, progress=None, fake_plan=None, truth_path=None, **kwargs):
+    def fake(exposure, targets, out_path, recipe, progress=None, fake_plan=None, truth_path=None, detectors=None,
+             **kwargs):
         if exposure["expnum"] == 3:
             raise OSError("disk")
         done.append(int(exposure["expnum"]))
         note = {"status": "mask_refused", "reason": "cp_mask: x", "seconds": {"pixels": 2.0}}
         progress("N10", note)
-        digest = fake_plan.digest if fake_plan is not None else ""
+        identity = staging.make_identity(recipe, targets, fake_plan, detectors)
         if fake_plan is not None:
             table = fake_plan.table[["name"]].copy()
-            table.attrs = {"recipe": recipe.id, "fake_plan": digest}
+            table.attrs = {"recipe": recipe.id, "fake_plan": fake_plan.digest}
             staging.write_parquet(truth_path, table)
-        write_empty_shard(out_path, recipe.id, digest)
+        write_empty_shard(out_path, **identity)
         return {"ccds": {"N10": note}, "seconds": 1.0}
 
     def run(*extra, targets="t.csv"):
@@ -384,8 +482,8 @@ def command_line(tmp_path, monkeypatch):
     return run
 
 
-def write_empty_shard(path, recipe, fake_plan=""):
-    bundle.write_stampset(path, staging.empty_stampset(staging.Recipe()), "shard", recipe=recipe, fake_plan=fake_plan)
+def write_empty_shard(path, recipe, **attrs):
+    bundle.write_stampset(path, staging.empty_stampset(staging.Recipe()), "shard", recipe=recipe, **attrs)
 
 
 def test_command_line_skips_and_reports(command_line, capsys):
@@ -402,10 +500,10 @@ def test_shards_of_another_recipe_are_not_replaced_silently(command_line, tmp_pa
     write_empty_shard(shard, "OTHER")
     assert command_line("--expnum", "1", "2") == (staging.EXIT_MISMATCH, [2])
     assert "1: RECIPE MISMATCH" in capsys.readouterr().out
-    assert staging.shard_identity(shard) == ("OTHER", "")
+    assert staging.shard_identity(shard)["recipe"] == "OTHER"
     assert command_line() == (staging.EXIT_FAILED, [])       # a failure outranks a mismatch
     assert command_line("--expnum", "1", "2", "--restage-mismatched") == (0, [1])
-    assert staging.shard_identity(shard) == (staging.Recipe().id, "")
+    assert staging.shard_identity(shard)["recipe"] == staging.Recipe().id
 
 
 @pytest.mark.parametrize("damage", ["empty", "text", "truncated"])
@@ -416,7 +514,7 @@ def test_unreadable_shards_are_replaced(command_line, tmp_path, damage):
     shard.write_bytes(content)
     assert staging.shard_identity(shard) is None
     assert command_line("--expnum", "1") == (0, [1])
-    assert staging.shard_identity(shard) == (staging.Recipe().id, "")
+    assert staging.shard_identity(shard)["recipe"] == staging.Recipe().id
 
 
 def fake_plan(ra, dec, mag, inject, lit=True, seed=5):
@@ -547,7 +645,8 @@ def test_command_line_compares_the_fake_plan(command_line, plan, tmp_path, capsy
     assert run() == (staging.EXIT_MISMATCH, [])              # staged without fakes
     assert "1: FAKE PLAN MISMATCH" in capsys.readouterr().out
     assert run("--restage-mismatched") == (0, [1])
-    assert staging.shard_identity(shard) == staging.truth_identity(truth) == (staging.Recipe().id, plan.digest)
+    assert staging.truth_identity(truth) == (staging.Recipe().id, plan.digest)
+    assert staging.shard_identity(shard)["fake_plan"] == plan.digest
     assert run() == (0, [])
     assert run(name="other") == (staging.EXIT_MISMATCH, [])  # another plan
     truth.unlink()
@@ -560,6 +659,34 @@ def test_command_line_compares_the_fake_plan(command_line, plan, tmp_path, capsy
         with pytest.raises(SystemExit) as stop:
             command_line(*first, *bad, targets="t.csv" if bad else "f.csv")
         assert stop.value.code == 2
+
+
+def test_command_line_compares_target_list_and_ccd_selection(command_line, tmp_path, capsys):
+    first = ("--expnum", "1")
+    longer = pd.concat([target_table([42.6], [-0.25]), target_table([42.7], [-0.25]).assign(name="new")])
+    tg.write_targets(tmp_path / "longer.csv", longer)
+    assert command_line(*first) == (0, [1])
+    assert command_line(*first, targets="longer.csv") == (staging.EXIT_MISMATCH, [])
+    assert "1: TARGET LIST MISMATCH" in capsys.readouterr().out
+    assert command_line(*first, "--restage-mismatched", targets="longer.csv") == (0, [1])
+    assert command_line(*first, targets="longer.csv") == (0, [])
+    assert command_line(*first, "--detectors", "N10", targets="longer.csv") == (staging.EXIT_MISMATCH, [])
+    assert "1: CCD SELECTION MISMATCH" in capsys.readouterr().out
+
+    # A shard from before these attributes existed: what it holds is not known.
+    write_empty_shard(tmp_path / "out" / "shard_1.h5", staging.Recipe().id)
+    assert command_line(*first) == (staging.EXIT_MISMATCH, [])
+    assert "unknown" in capsys.readouterr().out
+
+
+def test_targets_digest(exposure, plan):
+    targets = exposure["targets"]
+    digest = staging.targets_digest(targets)
+    assert staging.targets_digest(with_fakes(exposure, plan)) == digest       # the fake plan stands for the fakes
+    assert staging.targets_digest(targets.iloc[::-1]) == digest               # any order
+    changed = [targets.iloc[1:], targets.assign(ra=targets["ra"] + 1e-6), targets.assign(kind="blank"),
+               targets.assign(name=targets["name"] + "x")]
+    assert len({digest, *(staging.targets_digest(t) for t in changed)}) == 5
 
 
 def test_sigterm_leaves_nothing_behind(exposure, tmp_path):

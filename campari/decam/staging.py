@@ -45,9 +45,14 @@ from campari.decam import targets as tg
 from campari.decam import zeropoint as zpt
 
 EXIT_FAILED, EXIT_MISMATCH = 1, 3
+IDENTITY_LABELS = {"recipe": "recipe", "fake_plan": "fake plan", "targets_digest": "target list",
+                   "detectors": "CCD selection"}
 PRELOAD_RADIUS = 1.45    # degrees: the field of view, a CCD cone, and the rounding of the centre
 PRELOAD_MIN_CCDS = 8     # below this, reading catalogues CCD by CCD is cheaper
 STAGING_VERSION = 1      # raise when the staging algorithm changes: it enters the recipe id
+
+# The package's message when a registration is left with too few stars (astrometry.fit_transform).
+TOO_FEW_MATCHES = re.compile(r"Only \d+ matched (reference )?stars")
 
 # FITS cards kept in the per-stamp WCS header text.
 WCS_CARDS = re.compile(r"^(NAXIS[12]?|WCSAXES|CTYPE[12]|CUNIT[12]|CRVAL[12]|CRPIX[12]|CD[12]_[12]|PC[12]_[12]|"
@@ -61,7 +66,13 @@ DETECT_PARAMS = ("NUMBER", "FLAGS", "X_IMAGE", "Y_IMAGE", "XWIN_IMAGE", "YWIN_IM
 
 
 class CCDRefused(RuntimeError):
-    """A CCD fails a quality rule. Recorded in the ledger; not an error of the pipeline."""
+    """A CCD fails a quality rule. Recorded in the ledger; not an error of the pipeline.
+
+    Only failures that the data of one CCD can cause are turned into this, each where it is raised: too few
+    stars, sources or standards, a mask that cannot be used, a PSF that does not fit. Everything else (missing
+    or incomplete catalogues, unreadable files, a crashed SExtractor, any unforeseen exception) must stop the
+    exposure, because it would hit good CCDs just as well and go unnoticed in a ledger.
+    """
 
     def __init__(self, status, reason):
         super().__init__(reason)
@@ -310,7 +321,10 @@ def calibrate_pixels(image, stem, ext, detpos, work, config, recipe):
     skysub = sky_dir / f"{stem}.{detpos}.skysub.fits"
     pixels, sky, info = ps.sky_subtract(cracked, output=skysub, cp_mask=cp_mask, config=config,
                                         back_size=recipe.sky_back_size or None)
-    dq = pm.prepare_skysub_masks(image.parent, image, sky_dir, overwrite=True, environ=config.to_worker_env({}))
+    try:
+        dq = pm.prepare_skysub_masks(image.parent, image, sky_dir, overwrite=True, environ=config.to_worker_env({}))
+    except pm.MaskCodesUnreliable as exc:       # processing version whose mask values are not understood
+        raise CCDRefused("no_mask", str(exc)) from exc
     if not dq["applied"]:
         raise CCDRefused("no_mask", dq.get("reason", "data-quality mask not usable"))
     mask_path = pm.stage_mask_path(skysub)
@@ -395,15 +409,24 @@ def preload_catalogues(primary, band, mjd, config, recipe, cache):
 
 def register(header, detections, gaia, mask, mask_header, config):
     """Register the CCD to Gaia at the exposure epoch; returns the package's solution dictionary."""
+    from astropy.wcs import NoConvergence
     from decam_cosmology.calibration.astrometry import register_ccd_catalog
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        sol = register_ccd_catalog(
-            header, detections, gaia["ra"].to_numpy(), gaia["dec"].to_numpy(), mask=mask, mask_header=mask_header,
-            sparse_floor=config.astreg_min_stars, coarse_px=config.astreg_coarse_px,
-            rescue_codes=config.dq_star_rescue, wide_arcsec=config.astreg_wide_arcsec,
-            elong_adapt=config.astreg_elong_adapt)
+        try:
+            sol = register_ccd_catalog(
+                header, detections, gaia["ra"].to_numpy(), gaia["dec"].to_numpy(), mask=mask,
+                mask_header=mask_header, sparse_floor=config.astreg_min_stars, coarse_px=config.astreg_coarse_px,
+                rescue_codes=config.dq_star_rescue, wide_arcsec=config.astreg_wide_arcsec,
+                elong_adapt=config.astreg_elong_adapt)
+        except ValueError as exc:
+            # After its wide search the package lets "too few stars" escape. Any other ValueError is a bug.
+            if not TOO_FEW_MATCHES.match(str(exc)):
+                raise
+            raise CCDRefused("astrometry_failed", str(exc)) from exc
+        except NoConvergence as exc:
+            raise CCDRefused("astrometry_failed", "the WCS of the CCD cannot be inverted at the Gaia stars") from exc
     if not sol["ok"]:
         raise CCDRefused("astrometry_failed", f"no registration to Gaia ({len(gaia)} stars in the cone)")
     return sol
@@ -452,6 +475,46 @@ def pick_psf_stars(table, refs_by_survey, recipe, adapted=False):
     return best
 
 
+def refuse_broad_psf(ldac, selection, fwhm, work, recipe):
+    """Refuse a CCD whose PSF is too broad for the shard's PSF grid before the expensive PSF fit.
+
+    PSFEx derives PSF_FWHM, on which the decision rests, from its star sample alone. A model without spatial
+    variation on a small grid yields the same number in a fraction of a second.
+    """
+    from decam_cosmology.calibration.psf import PSFExModel, build_psf
+    from decam_cosmology.calibration.zeropoint import psf_geometry
+
+    rows, snr, max_ellip, fwhm_range, _ = selection
+    geometry = psf_geometry(fwhm)
+    if geometry["size"] <= recipe.psf_grid_size:
+        return
+    try:
+        model = PSFExModel(build_psf(training_set(ldac, rows, work / "probe.ldac"), work / "probe.psf", degree=0,
+                                     sampling=geometry["sampling"], size=51, executable=find_executable("psfex"),
+                                     sample_fwhm_range=fwhm_range, sample_minsn=min(20.0, snr),
+                                     sample_maxellip=max_ellip))
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+        return                                  # let the full fit decide
+    if np.isfinite(model.fwhm) and model.fwhm > 0:
+        check_grid(geometry["size"], model, recipe)
+
+
+def check_grid(grid_size, model, recipe):
+    if not grid_fits(grid_size, model, recipe.psf_grid_size, recipe.stamp_mode):
+        raise CCDRefused("psf_too_broad", f"PSF_FWHM {model.fwhm:.1f} px does not fit a "
+                                          f"{recipe.psf_grid_size}-cell PSF grid")
+
+
+def training_set(ldac, rows, path):
+    """Write the given rows of a FITS_LDAC catalogue to a new one."""
+    from astropy.io import fits
+
+    with fits.open(ldac, memmap=False) as hdul:
+        hdul[2].data = hdul[2].data[rows]
+        hdul.writeto(path)
+    return path
+
+
 def fit_psf(ldac, table, selection, work, recipe):
     """Train PSFEx on the selected stars. Returns the model, its path and a summary."""
     from astropy.io import fits
@@ -461,10 +524,7 @@ def fit_psf(ldac, table, selection, work, recipe):
     rows, snr, max_ellip, fwhm_range, _ = selection
     fwhm = float(np.median(table["FWHM_IMAGE"][rows]))
     geometry = psf_geometry(fwhm)
-    training = work / "psfstars.ldac"
-    with fits.open(ldac, memmap=False) as hdul:
-        hdul[2].data = hdul[2].data[rows]
-        hdul.writeto(training)
+    training = training_set(ldac, rows, work / "psfstars.ldac")
     degree = 2 if len(rows) >= recipe.psf_degree2_stars else 1 if len(rows) >= recipe.psf_degree1_stars else 0
     try:
         path = build_psf(training, work / "ccd.psf", degree=degree, sampling=geometry["sampling"],
@@ -472,14 +532,12 @@ def fit_psf(ldac, table, selection, work, recipe):
                          sample_minsn=min(20.0, snr), sample_maxellip=max_ellip)
         model = PSFExModel(path)
         header = fits.getheader(path, 1)
-    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:   # PSFEx gave up, or left a broken model
         raise CCDRefused("psf_failed", f"PSFEx: {str(exc)[-200:]}") from exc
     accepted = int(header.get("ACCEPTED", 0))
     if accepted < recipe.psf_min_stars or not (np.isfinite(model.fwhm) and model.fwhm > 0):
         raise CCDRefused("psf_failed", f"PSFEx accepted {accepted} of {len(rows)} stars")
-    if not grid_fits(model, recipe.psf_grid_size, recipe.stamp_mode):
-        raise CCDRefused("psf_too_broad", f"PSF_FWHM {model.fwhm:.1f} px does not fit a "
-                                          f"{recipe.psf_grid_size}-cell PSF grid")
+    check_grid(model.cube.shape[1], model, recipe)
     return model, path, {"fwhm": fwhm, "n_psf": accepted, "psf_degree": degree,
                          "psf_chi2": float(header.get("CHI2", np.nan))}
 
@@ -492,27 +550,28 @@ def train_psf(skysub, ldac, vignette, table, refs, work, recipe, sfft_root):
     for adapted in (False, True):
         selection = pick_psf_stars(table, refs, recipe, adapted)
         fwhm = float(np.median(table["FWHM_IMAGE"][selection[0]]))
-        if 8 * fwhm + 4 > vignette:      # cut-outs too small for these stars: extract the same catalogue again
-            vignette = vignette_size(fwhm)
-            ldac, _ = detect_sources(skysub, work, recipe, vignette, sfft_root)
         directory = work / f"cuts{adapted:d}"
         directory.mkdir()
         try:
+            refuse_broad_psf(ldac, selection, fwhm, directory, recipe)
+            if 8 * fwhm + 4 > vignette:      # cut-outs too small for these stars: extract the same catalogue again
+                vignette = vignette_size(fwhm)
+                ldac, _ = detect_sources(skysub, work, recipe, vignette, sfft_root)
             return *fit_psf(ldac, table, selection, directory, recipe), selection
         except CCDRefused:
             if selection[4]:
                 raise
 
 
-def grid_fits(model, size, mode):
-    """Whether pad_grid(..., size) leaves every stamp rendered from the model unchanged.
+def grid_fits(grid_size, model, size, mode):
+    """Whether pad_grid(..., size) leaves every stamp rendered from a model of `grid_size` cells unchanged.
 
     A truncated stamp only draws on grid cells within the truncation radius plus the Lanczos-3 half-width.
     """
     from decam_cosmology.calibration.psf import LANCZOS_A, parse_stamp_mode
 
     k = parse_stamp_mode(mode)
-    return model.cube.shape[1] <= size or (
+    return grid_size <= size or (
         k is not None and k * model.fwhm / model.sampling + LANCZOS_A <= size // 2)
 
 
@@ -562,10 +621,10 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
     Returns (StampSet, star table, truth table of the injected fakes or None without a fake plan).
     """
     from decam_cosmology.calibration import recalibrate as rc
-    from decam_cosmology.calibration.catalogs import references
+    from decam_cosmology.calibration.catalogs import CalibrationUnavailable, references
     from decam_cosmology.calibration.passbands import parse_band
     from decam_cosmology.calibration.psf import forced_flux, sky_sigma
-    from decam_cosmology.pixels.masks import flag_sources, without_codes
+    from decam_cosmology.pixels.masks import MaskCodesUnreliable, flag_sources, without_codes
 
     with timer.step("pixels"):
         pixels, sky, mask, header, mask_header, sky_info, skysub = calibrate_pixels(
@@ -587,7 +646,10 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
     with timer.step("register"):
         wcs = tg.as_wcs(header)
         ra, dec = wcs.all_pix2world(table["XWIN_IMAGE"], table["YWIN_IMAGE"], 1)
-        cone = rc.ccd_sky_cone(ra, dec)
+        try:
+            cone = rc.ccd_sky_cone(ra, dec)
+        except CalibrationUnavailable as exc:
+            raise CCDRefused("no_sources", "no detection with finite coordinates") from exc
         gaia = load_gaia(*cone, mjd, config, recipe, cache)
         solution = register(header, table, gaia, mask, mask_header, config)
         header = solution["header"]
@@ -607,7 +669,10 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
     radius = 2.0 * (sky_info["SKYFWHM"] if np.isfinite(sky_info["SKYFWHM"]) else 5.0)
     attempts = [mask]
     if np.isin(mask, config.dq_star_rescue).any():
-        attempts.append(without_codes(mask, config.dq_star_rescue, header=mask_header))
+        try:
+            attempts.append(without_codes(mask, config.dq_star_rescue, header=mask_header))
+        except MaskCodesUnreliable:
+            pass                                # the code cannot be told apart from others: no second attempt
     solved = None
     for attempt, star_mask in enumerate(attempts):
         last = attempt == len(attempts) - 1
@@ -740,17 +805,38 @@ def empty_stampset(recipe):
                            np.zeros((0, m, m)), [])
 
 
+def targets_digest(targets):
+    """Digest of the real targets of a list: names, positions and kinds, in any order.
+
+    Fakes are left out: the fake plan, recorded beside this digest, fixes them. A list with fakes and the same
+    list without them therefore agree.
+    """
+    real = targets[targets["kind"] != "fake"]
+    lines = sorted(f"{name},{ra:.9f},{dec:.9f},{kind}"
+                   for name, ra, dec, kind in zip(real["name"], real["ra"], real["dec"], real["kind"]))
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+
+
+def make_identity(recipe, targets, fake_plan=None, detectors=None):
+    """Everything that decides what a shard holds, as shard attributes. Compared before a shard is skipped."""
+    return {"recipe": recipe.id, "fake_plan": fake_plan.digest if fake_plan is not None else "",
+            "targets_digest": targets_digest(targets), "detectors": " ".join(sorted(detectors)) if detectors else "all"}
+
+
 def shard_identity(path):
-    """(recipe id, fake-plan digest) of an existing shard, or None when there is no readable shard at `path`."""
+    """The attributes of make_identity from an existing shard, or None when there is no readable shard at `path`.
+
+    An attribute that the shard does not have (it was written by an older version) is "unknown".
+    """
     import h5py
 
     try:
         with h5py.File(path, "r") as f:
             if f.attrs.get("schema") != bundle.SCHEMA or f.attrs.get("kind") != "shard":
                 return None
-            if not all(name in f for name in ("epochs", "image", "mask", "psf_grid", "wcs")):
+            if not all(name in f for name in ("epochs", "image", "mask", "psf_grid", "wcs")) or "recipe" not in f.attrs:
                 return None
-            return str(f.attrs["recipe"]), str(f.attrs.get("fake_plan", ""))
+            return {key: str(f.attrs.get(key, "unknown")) for key in IDENTITY_LABELS}
     except (OSError, KeyError, RuntimeError):
         return None
 
@@ -894,10 +980,10 @@ def _stage_exposure(exposure, targets, out_path, recipe=None, *, detectors=None,
             truth.attrs = {"recipe": recipe.id, "fake_plan": fake_plan.digest, "expnum": expnum}
             write_parquet(truth_path, truth)
         # The fit stage checks its own PSF mode, fit radius and mask rule against these attributes.
-        bundle.write_stampset(out_path, stamps, "shard", expnum=expnum, band=band, recipe=recipe.id,
+        bundle.write_stampset(out_path, stamps, "shard", expnum=expnum, band=band,
+                              **make_identity(recipe, targets, fake_plan, detectors),
                               stamp_mode=recipe.stamp_mode, r_fit=float(recipe.r_fit),
                               ignored_dq_codes=list(zpt.IGNORED_CODES),
-                              fake_plan=fake_plan.digest if fake_plan is not None else "",
                               ledger=json.loads(json.dumps(ledger, default=float)),
                               **program_versions(str(config.paths.sfft_root)))
     finally:
@@ -938,7 +1024,7 @@ def main(argv=None):
     parser.add_argument("--tmpdir", help="node-local scratch space (default $TMPDIR or /tmp)")
     parser.add_argument("--overwrite", action="store_true", help="redo every exposure whose shard exists")
     parser.add_argument("--restage-mismatched", action="store_true",
-                        help="redo exposures whose shard was staged with another recipe or fake plan")
+                        help="redo exposures whose shard has another recipe, target list, fake plan or CCD selection")
     args = parser.parse_args(argv)
 
     recipe = Recipe.from_yaml(args.recipe) if args.recipe else Recipe()
@@ -965,8 +1051,8 @@ def main(argv=None):
 def run(exposures, targets, out_dir, recipe, args, plan=None):
     """Stage every exposure of a table; returns the exit code of the command line.
 
-    0: every exposure has a shard of this recipe and fake plan. EXIT_FAILED: at least one exposure failed.
-    EXIT_MISMATCH: none failed, but shards of another recipe or fake plan were found and left alone.
+    0: every exposure has a shard of this recipe, target list, fake plan and CCD selection. EXIT_FAILED: at least
+    one exposure failed. EXIT_MISMATCH: none failed, but shards that differ in one of these were left alone.
     """
     def progress(detpos, note):
         seconds = sum(note["seconds"].values())
@@ -977,7 +1063,7 @@ def run(exposures, targets, out_dir, recipe, args, plan=None):
 
     if plan is not None:
         print(f"fake plan {plan.digest}: {len(plan.table)} fakes", flush=True)
-    wanted = (recipe.id, plan.digest if plan is not None else "")
+    wanted = make_identity(recipe, targets, plan, args.detectors)
     cache = make_catalogue_cache(args.catalogue_cache)
     failed, mismatched = [], []
     for _, exposure in exposures.iterrows():
@@ -986,21 +1072,23 @@ def run(exposures, targets, out_dir, recipe, args, plan=None):
         truth = out_dir / "fakes" / f"faketruth_{expnum}.parquet"
         if shard.exists() and not args.overwrite:
             found = shard_identity(shard)
-            if found == wanted and (plan is None or truth_identity(truth) == wanted):
-                print(f"{expnum}: shard exists, skipped", flush=True)
-                continue
+            differs = [] if found is None else [key for key in wanted if found[key] != wanted[key]]
             if found is None:
                 print(f"{expnum}: existing shard is unreadable, staging again", flush=True)
-            elif found == wanted:
-                print(f"{expnum}: truth of the fakes is missing, staging again", flush=True)
-            else:
-                what = f"shard of recipe {found[0]}, fake plan {found[1] or 'none'}"
+            elif differs:
+                what = ", ".join(f"{IDENTITY_LABELS[key]} {found[key] or 'none'} instead of {wanted[key] or 'none'}"
+                                 for key in differs)
                 if not args.restage_mismatched:
                     mismatched.append(expnum)
-                    kind = "RECIPE" if found[0] != wanted[0] else "FAKE PLAN"
-                    print(f"{expnum}: {kind} MISMATCH, {what} left alone", flush=True)
+                    print(f"{expnum}: {IDENTITY_LABELS[differs[0]].upper()} MISMATCH, shard left alone: {what}",
+                          flush=True)
                     continue
-                print(f"{expnum}: {what}, staging again", flush=True)
+                print(f"{expnum}: staging again: {what}", flush=True)
+            elif plan is not None and truth_identity(truth) != (wanted["recipe"], wanted["fake_plan"]):
+                print(f"{expnum}: truth of the fakes is missing, staging again", flush=True)
+            else:
+                print(f"{expnum}: shard exists, skipped", flush=True)
+                continue
         print(f"{expnum}: started", flush=True)
         try:
             ledger = stage_exposure(exposure, targets, shard, recipe, tmpdir=args.tmpdir, detectors=args.detectors,
@@ -1020,8 +1108,8 @@ def run(exposures, targets, out_dir, recipe, args, plan=None):
     if failed:
         print(f"{len(failed)} exposures failed: {failed}", file=sys.stderr)
     if mismatched:
-        print(f"{len(mismatched)} shards of another recipe or fake plan (use --restage-mismatched to redo them): "
-              f"{mismatched}", file=sys.stderr)
+        print(f"{len(mismatched)} shards do not match this run (use --restage-mismatched to redo them): {mismatched}",
+              file=sys.stderr)
     return EXIT_FAILED if failed else EXIT_MISMATCH if mismatched else 0
 
 
