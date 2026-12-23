@@ -31,6 +31,8 @@ if [ -n "${FIT_CONFIG:-}" ]; then
     config_args=(--config "$FIT_CONFIG"); echo "config $FIT_CONFIG"
 fi
 echo "fits go to $FITS"
+# FIT_EXTRA_ARGS: further fit_batch options, e.g. "--reject --fit-position joint".
+[ -n "${FIT_EXTRA_ARGS:-}" ] && echo "extra fit_batch options: $FIT_EXTRA_ARGS"
 
 truth_args=()
 if grep -q '^FAKE_' "$logdir/names.txt"; then
@@ -56,7 +58,8 @@ for ((k = 0; k < FIT_PROCS; k++)); do
     awk -v n="$total" -v s="$((FIT_TASK * FIT_PROCS + k))" '(NR - 1) % n == s' "$logdir/names.txt" > "$logdir/names_$k.txt"
     [ -s "$logdir/names_$k.txt" ] || continue
     "${PYTHON[@]}" -m campari.decam.fit_batch --bundles "$BUNDLES" --windows "${WINDOW_TABLES[@]}" \
-        "${truth_args[@]}" "${config_args[@]}" --out-dir "$FITS" --names-file "$logdir/names_$k.txt" \
+        "${truth_args[@]}" "${config_args[@]}" ${FIT_EXTRA_ARGS:-} --out-dir "$FITS" \
+        --names-file "$logdir/names_$k.txt" \
         --workers "$FIT_WORKERS" \
         > "$logdir/proc_$k.log" 2>&1 &
     pids[k]=$!
