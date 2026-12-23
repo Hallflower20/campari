@@ -115,11 +115,92 @@ def test_colours_and_fields():
     assert colours["median_mmag"].iloc[0] == pytest.approx(-0.02 * scoring.MMAG)
 
 
-def test_load_benchmark_keeps_cosmology_list(tmp_path):
-    frame = pd.DataFrame({column: [1.0, 1.0] for column in scoring.BENCHMARK_COLUMNS})
-    frame["DES_SNID"] = ["11", "12"]
+def test_load_benchmark_cosmology_list_and_sfft_source(tmp_path):
+    frame = pd.DataFrame({column: [1.0] * 3 for column in scoring.BENCHMARK_COLUMNS})
+    frame["DES_SNID"] = ["11", "11", "12"]
+    frame["REQ"] = ["BOX1", "BOX1", "BOX2"]
+    for column in ("BATCH", "band", "det"):
+        frame[column] = "x"
+    frame["dir"] = ["d0", "d1", "d0"]
     frame.to_parquet(tmp_path / "rows.parquet")
     (tmp_path / "cids.csv").write_text("CID,IDSURVEY\n11,10\n12,5\n")
+    (tmp_path / "export_zp27.5").mkdir()
+    export = frame.loc[:1, ["REQ", "BATCH", "band", "dir", "det"]].rename(columns={"REQ": "SNID"})
+    export["FLUX_OURS_BASESUB"], export["FLUXERR_OURS_BASESUB"] = [2.0, 3.0], 1.0
+    export["HAS_BASELINE"] = [True, False]
+    export.to_parquet(tmp_path / "export_zp27.5" / "points.parquet")
     bench = scoring.load_benchmark(tmp_path / "rows.parquet", tmp_path / "cids.csv")
-    assert bench["SNID"].tolist() == ["11"]
-    assert {"F_REF", "F_SFFT", "E_REF_PRED", "NIGHT"} <= set(bench.columns)
+    assert bench["SNID"].tolist() == ["11", "11"]
+    assert bench["F_SFFT"].iloc[0] == 2.0 and np.isnan(bench["F_SFFT"].iloc[1])
+    matched = scoring.load_benchmark(tmp_path / "rows.parquet", tmp_path / "cids.csv", sfft="matched")
+    assert matched["F_SFFT"].tolist() == [1.0, 1.0]
+
+
+def make_curves(n_sn=40, n_night=12, err_a=10.0, err_b=10.0, offset=0.0, seed=3, level_step=10.0, level0=40.0):
+    """Flat-topped light curves seen by two methods; ``a`` is fainter than ``b`` by the fraction ``offset``."""
+    rng = np.random.default_rng(seed)
+    a, b = [], []
+    for k in range(n_sn):
+        for band in "gr":
+            level = level0 + level_step * k
+            for n in range(n_night):
+                common = {"SNID": f"sn{k}", "band": band, "MJD": 59000.2 + 4 * n + (0.01 if band == "r" else 0.0)}
+                a.append({**common, "FLUXCAL": level * (1 - offset) + rng.normal(0, err_a), "FLUXCALERR": err_a})
+                b.append({**common, "FLUXCAL": level + rng.normal(0, err_b), "FLUXCALERR": err_b})
+    return pd.DataFrame(a), pd.DataFrame(b)
+
+
+def test_join_pair_nightly_single_and_unmatched():
+    base = {"SNID": "s", "band": "g", "FLUXCALERR": 2.0}
+    a = pd.DataFrame(
+        [{**base, "MJD": 59000.20, "FLUXCAL": 9.0}, {**base, "MJD": 59000.21, "FLUXCAL": 11.0},
+         {**base, "MJD": 59004.20, "FLUXCAL": 5.0}, {**base, "MJD": 59008.20, "FLUXCAL": 7.0}]
+    )
+    b = pd.DataFrame(
+        [{**base, "MJD": 59000.205, "FLUXCAL": 10.5, "kind": "nightly"},
+         {**base, "MJD": 59004.2001, "FLUXCAL": 5.5, "kind": "single"},
+         {**base, "MJD": 59012.20, "FLUXCAL": 1.0, "kind": "nightly"}]
+    )
+    joined, a_only, b_only = scoring.join_pair(a, b)
+    assert joined["F_a"].tolist() == [10.0, 5.0]
+    assert joined["F_b"].tolist() == [10.5, 5.5]
+    assert joined["E_a"].iloc[0] == pytest.approx(np.sqrt(2.0))
+    assert a_only["FLUXCAL"].tolist() == [7.0] and b_only["FLUXCAL"].tolist() == [1.0]
+    swapped, _, _ = scoring.join_pair(b, a)
+    assert swapped["F_b"].tolist() == [10.0, 5.0] and swapped["F_a"].tolist() == [10.5, 5.5]
+
+
+def test_score_pair_offset_and_completeness():
+    a, b = make_curves(err_a=1.0, err_b=1.0, offset=0.02)
+    a = a.iloc[2:]
+    for selection in ("loo", "mean"):
+        scores, complete = scoring.score_pair(a, b, selection=selection, n_boot=50)
+        row = scores.set_index(["snr_min", "band"]).loc[(10, "griz")]
+        assert row["median_mmag"] == pytest.approx(0.02 * scoring.MMAG, abs=0.5)
+        assert row["err_ratio"] == 1.0
+        griz = complete.set_index("band").loc["griz"]
+        assert (griz["both"], griz["a_only"], griz["b_only"]) == (len(b) - 2, 0, 2)
+
+
+def test_mean_cut_biases_unequal_errors_but_loo_does_not():
+    # every epoch sits at the mean cut's threshold, where the selection acts
+    a, b = make_curves(n_sn=200, err_a=30.0, err_b=8.0, level0=110.0, level_step=0.0)
+    keywords = {"thresholds": (5,), "bands": ("griz",), "n_boot": 2}
+    loo = scoring.score_pair(a, b, selection="loo", **keywords)[0].iloc[0]
+    mean = scoring.score_pair(a, b, selection="mean", **keywords)[0].iloc[0]
+    assert abs(loo["median_mmag"]) < 10
+    assert mean["median_mmag"] < -20  # the noisier method reads brighter among epochs that pass
+
+
+def test_load_debass_sfft_filters_and_deduplicates(tmp_path):
+    row = {
+        "TARGET_SNID": "2021a", "REQ": "BOX1", "band": "g", "kind": "nightly", "MJD": 59000.2, "dir": "d0",
+        "det": "N1", "E_OURS": 1.0, "X_DIFF": 100.0, "Y_DIFF": 100.0, "FLUX_OURS_BASESUB": 5.0,
+        "FLUXERR_OURS_BASESUB": 1.0, "HAS_BASELINE": True,
+    }  # fmt: skip
+    rows = [row, {**row, "det": "N2", "FLUXERR_OURS_BASESUB": 2.0}, {**row, "MJD": 59004.2, "dir": "d1"},
+            {**row, "MJD": 59008.2, "dir": "d2", "HAS_BASELINE": False}]
+    pd.DataFrame(rows).to_parquet(tmp_path / "points.parquet")
+    out = scoring.load_debass_sfft(points=tmp_path / "points.parquet")
+    assert out.attrs["counts"] == {"export": (4, 1), "has_baseline": (3, 1), "deduplicated": (2, 1)}
+    assert out["SNID"].tolist() == ["2021a", "2021a"] and out["FLUXCALERR"].tolist() == [1.0, 1.0]
