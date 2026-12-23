@@ -165,7 +165,7 @@ def find_donors(image, mask, model, zeropoint, stars, detections, *, sigma, gain
     if stars is None or detections is None or not len(stars):
         return pd.DataFrame(columns=columns)
     good = zpt.good_pixels(mask) & np.isfinite(image)
-    keep = stars["survives_clip"].to_numpy(bool)
+    keep = stars["survives_clip"].to_numpy(bool, copy=True)
     if "pos_source" in stars:
         keep &= (stars["pos_source"] != "CENTROID").to_numpy()
     keep &= np.asarray(detections["FLUX_MAX"], float)[stars["row"].to_numpy(int)] < DONOR_MAX_PEAK * saturation

@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import signal
 import subprocess
@@ -10,7 +11,8 @@ import pandas as pd
 import pytest
 from astropy.io import fits
 
-from campari.decam import bundle, staging
+from campari.decam import bundle, fakes, staging
+from campari.decam import inject as inject_module
 from campari.decam import targets as tg
 from campari.decam import zeropoint as zpt
 from campari.decam.tests.test_targets import ccd_header, target_table
@@ -358,18 +360,23 @@ def command_line(tmp_path, monkeypatch):
         "dq_path": "d"}))
     done = []
 
-    def fake(exposure, targets, out_path, recipe, progress=None, **kwargs):
+    def fake(exposure, targets, out_path, recipe, progress=None, fake_plan=None, truth_path=None, **kwargs):
         if exposure["expnum"] == 3:
             raise OSError("disk")
         done.append(int(exposure["expnum"]))
         note = {"status": "mask_refused", "reason": "cp_mask: x", "seconds": {"pixels": 2.0}}
         progress("N10", note)
-        write_empty_shard(out_path, recipe.id)
+        digest = fake_plan.digest if fake_plan is not None else ""
+        if fake_plan is not None:
+            table = fake_plan.table[["name"]].copy()
+            table.attrs = {"recipe": recipe.id, "fake_plan": digest}
+            staging.write_parquet(truth_path, table)
+        write_empty_shard(out_path, recipe.id, digest)
         return {"ccds": {"N10": note}, "seconds": 1.0}
 
-    def run(*extra):
+    def run(*extra, targets="t.csv"):
         done.clear()
-        code = staging.main(["--exposures", str(tmp_path / "e.csv"), "--targets", str(tmp_path / "t.csv"),
+        code = staging.main(["--exposures", str(tmp_path / "e.csv"), "--targets", str(tmp_path / targets),
                              "--out-dir", str(tmp_path / "out"), *extra])
         return code, list(done)
 
@@ -377,8 +384,8 @@ def command_line(tmp_path, monkeypatch):
     return run
 
 
-def write_empty_shard(path, recipe):
-    bundle.write_stampset(path, staging.empty_stampset(staging.Recipe()), "shard", recipe=recipe)
+def write_empty_shard(path, recipe, fake_plan=""):
+    bundle.write_stampset(path, staging.empty_stampset(staging.Recipe()), "shard", recipe=recipe, fake_plan=fake_plan)
 
 
 def test_command_line_skips_and_reports(command_line, capsys):
@@ -395,10 +402,10 @@ def test_shards_of_another_recipe_are_not_replaced_silently(command_line, tmp_pa
     write_empty_shard(shard, "OTHER")
     assert command_line("--expnum", "1", "2") == (staging.EXIT_MISMATCH, [2])
     assert "1: RECIPE MISMATCH" in capsys.readouterr().out
-    assert staging.shard_recipe(shard) == "OTHER"
+    assert staging.shard_identity(shard) == ("OTHER", "")
     assert command_line() == (staging.EXIT_FAILED, [])       # a failure outranks a mismatch
     assert command_line("--expnum", "1", "2", "--restage-mismatched") == (0, [1])
-    assert staging.shard_recipe(shard) == staging.Recipe().id
+    assert staging.shard_identity(shard) == (staging.Recipe().id, "")
 
 
 @pytest.mark.parametrize("damage", ["empty", "text", "truncated"])
@@ -407,9 +414,152 @@ def test_unreadable_shards_are_replaced(command_line, tmp_path, damage):
     write_empty_shard(shard, staging.Recipe().id)
     content = {"empty": b"", "text": b"not hdf5", "truncated": shard.read_bytes()[:-500]}[damage]
     shard.write_bytes(content)
-    assert staging.shard_recipe(shard) is None
+    assert staging.shard_identity(shard) is None
     assert command_line("--expnum", "1") == (0, [1])
-    assert staging.shard_recipe(shard) == staging.Recipe().id
+    assert staging.shard_identity(shard) == (staging.Recipe().id, "")
+
+
+def fake_plan(ra, dec, mag, inject, lit=True, seed=5):
+    """A plan of sources of constant magnitude; `lit` says which of them shine on the test exposure."""
+    n = len(ra)
+    lit = np.broadcast_to(lit, n)
+    table = pd.DataFrame({
+        "name": [f"FAKE_{i}" for i in range(n)], "ra": ra, "dec": dec, "field": "S1", "lightcurve": "constant",
+        "mag_peak": mag, "t0": MJD, "t_rise": 20.0, "t_fall": 90.0, "tail": 5.0,
+        "on_start": np.where(lit, MJD - 10, MJD + 100), "on_end": MJD + 200, "mjd_start": MJD - 60,
+        "mjd_end": MJD + 300, "inject": inject, "jitter_px": 0.0, "psf_broaden": 0.0})
+    for band in fakes.BANDS:
+        table["dm_" + band] = 0.0
+    return fakes.FakePlan(table, seed, {})
+
+
+@pytest.fixture
+def plan(exposure):
+    """Fakes between the injected stars: bright model, transplant, one that does not shine, one too bright to have a
+    donor star, and one with its core on the masked pixels."""
+    x = np.array([107.5, 202.5, 297.5, 392.5, 710.0])
+    y = np.array([107.5, 107.5, 107.5, 107.5, 501.0])
+    ra, dec = tg.as_wcs(ccd_header(nx=SIZE, ny=SIZE)).all_pix2world(x, y, 0)
+    return fake_plan(ra, dec, [19.0, 20.3, 19.0, 14.0, 19.0], ["model", "transplant", "model", "transplant", "model"],
+                     lit=[True, True, False, True, True])
+
+
+def with_fakes(exposure, plan):
+    return pd.concat([exposure["targets"], plan.targets], ignore_index=True)
+
+
+def test_fakes_go_into_their_own_stamps_only(exposure, catalogues, plan, tmp_path, monkeypatch):
+    real_inject = inject_module.inject_fakes
+
+    def careless_inject(*args, stars, **kwargs):
+        out = real_inject(*args, stars=stars, **kwargs)
+        stars["survives_clip"].to_numpy()[:] = False      # what a careless injector may do to its input
+        return out
+
+    monkeypatch.setattr(inject_module, "inject_fakes", careless_inject)
+    options = dict(tmpdir=tmp_path, detectors=["N10"])
+    staging.stage_exposure(exposure, exposure["targets"], tmp_path / "plain.h5", **options,
+                           star_table_path=tmp_path / "plain.parquet")
+    ledger = staging.stage_exposure(exposure, with_fakes(exposure, plan), tmp_path / "fakes.h5", **options,
+                                    fake_plan=plan, truth_path=tmp_path / "truth.parquet",
+                                    star_table_path=tmp_path / "fakes.parquet")
+    plain, shard = bundle.read_stampset(tmp_path / "plain.h5"), bundle.read_stampset(tmp_path / "fakes.h5")
+    assert plain.attrs["fake_plan"] == "" and shard.attrs["fake_plan"] == plan.digest
+    assert plain.attrs["recipe"] == shard.attrs["recipe"]
+
+    # Real targets do not notice the fakes.
+    is_fake = np.char.startswith(shard.epochs["name"], b"FAKE")
+    real = shard.select(~is_fake)
+    assert real.epochs.tobytes() == plain.epochs.tobytes() and real.wcs == plain.wcs
+    for stack in ("image", "mask", "psf_grid"):
+        assert np.array_equal(getattr(real, stack), getattr(plain, stack))
+    assert (tmp_path / "plain.parquet").read_bytes() == (tmp_path / "fakes.parquet").read_bytes()
+
+    truth = pd.read_parquet(tmp_path / "truth.parquet")
+    assert list(truth["status"]) == ["injected", "injected", "zero_flux", "no_donor", "masked"]
+    assert truth.attrs["fake_plan"] == plan.digest and truth.attrs["recipe"] == staging.Recipe().id
+    assert ledger["ccds"]["N10"]["fakes"] == {"injected": 2, "zero_flux": 1, "no_donor": 1, "masked": 1}
+    fake = shard.select(is_fake)
+    assert list(np.char.decode(fake.epochs["name"])) == list(truth["name"])
+    np.testing.assert_array_equal(fake.epochs["xc"], truth["x"])
+    assert ((fake.epochs["status"] & bundle.STATUS_MASKED_CORE != 0) == truth["core_masked"]).all()
+    np.testing.assert_allclose(truth["zp"], fake.epochs["zp"], rtol=0, atol=1e-12)
+
+    # Fluxes measured on the stamps of the shard.
+    for k, row in truth.iterrows():
+        ep = fake.epochs[k]
+        fit = zpt.measure_stars(fake.image[k], fake.mask[k], as_model(fake.psf_grid[k], ep["psf_samp"], ep["psf_fwhm"]),
+                                ep["xc"] - ep["x0"], ep["yc"] - ep["y0"], ep["sky_sigma"], ep["gain"])
+        expected = 0.0 if row["status"] in ("zero_flux", "no_donor") else row["flux_adu"]
+        assert np.isnan(row["flux_adu"]) == (row["status"] == "no_donor")
+        assert abs(fit["flux"][0] - expected) < 5 * fit["flux_err"][0]
+
+
+def test_truth_is_written_before_the_shard(exposure, catalogues, plan, tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        assert (tmp_path / "truth.parquet").is_file()
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bundle, "write_stampset", fail)
+    with pytest.raises(OSError, match="disk full"):
+        staging.stage_exposure(exposure, with_fakes(exposure, plan), tmp_path / "s.h5", detectors=["N10"],
+                               tmpdir=tmp_path, fake_plan=plan, truth_path=tmp_path / "truth.parquet")
+
+
+def test_fakes_without_a_zeropoint(exposure, catalogues, plan, tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise zpt.ZeropointFailed("too few standards")
+
+    monkeypatch.setattr(zpt, "solve_zeropoint", fail)
+    staging.stage_exposure(exposure, plan.targets, tmp_path / "s.h5", detectors=["N10", "N11"], tmpdir=tmp_path,
+                           fake_plan=plan, truth_path=tmp_path / "truth.parquet")
+    shard, truth = bundle.read_stampset(tmp_path / "s.h5"), pd.read_parquet(tmp_path / "truth.parquet")
+    assert len(shard) == len(truth) == 5 and (truth["status"] == "no_zeropoint").all()
+    assert (shard.epochs["status"] & bundle.STATUS_ZP_FAILED).all()
+
+
+def test_fakes_are_refused_unless_they_match_the_plan(exposure, plan, tmp_path):
+    targets = with_fakes(exposure, plan)
+    staging.check_fakes(targets, plan)
+    staging.check_fakes(exposure["targets"], None)
+    with pytest.raises(ValueError, match="no fake plan"):
+        staging.stage_exposure(exposure, targets, tmp_path / "s.h5", tmpdir=tmp_path)
+    with pytest.raises(ValueError, match="truth_path"):
+        staging.stage_exposure(exposure, targets, tmp_path / "s.h5", tmpdir=tmp_path, fake_plan=plan)
+    with pytest.raises(ValueError, match="not in the plan"):
+        staging.check_fakes(targets.replace({"name": {"FAKE_0": "FAKE_9"}}), plan)
+    with pytest.raises(ValueError, match="arcsec"):
+        staging.check_fakes(targets.assign(dec=targets["dec"] + 1e-5), plan)
+
+
+def test_command_line_compares_the_fake_plan(command_line, plan, tmp_path, capsys):
+    plan.write(tmp_path / "plan")
+    other = dataclasses.replace(plan, seed=6)
+    other.write(tmp_path / "other")
+    tg.write_targets(tmp_path / "f.csv", pd.concat([target_table([42.6], [-0.25]), plan.targets]))
+    first = ("--expnum", "1")
+    shard, truth = tmp_path / "out" / "shard_1.h5", tmp_path / "out" / "fakes" / "faketruth_1.parquet"
+
+    def run(*extra, name="plan"):
+        return command_line(*first, "--fake-plan", str(tmp_path / name), *extra, targets="f.csv")
+
+    assert command_line(*first) == (0, [1])
+    assert run() == (staging.EXIT_MISMATCH, [])              # staged without fakes
+    assert "1: FAKE PLAN MISMATCH" in capsys.readouterr().out
+    assert run("--restage-mismatched") == (0, [1])
+    assert staging.shard_identity(shard) == staging.truth_identity(truth) == (staging.Recipe().id, plan.digest)
+    assert run() == (0, [])
+    assert run(name="other") == (staging.EXIT_MISMATCH, [])  # another plan
+    truth.unlink()
+    assert run() == (0, [1])                                 # truth lost
+    assert command_line(*first) == (staging.EXIT_MISMATCH, [])
+    assert command_line(*first, "--restage-mismatched") == (0, [1])
+    assert not truth.exists()                                # no stale truth beside a shard without fakes
+
+    for bad in ([], ["--fake-plan", str(tmp_path / "plan")]):  # fakes without a plan; a plan without its fakes
+        with pytest.raises(SystemExit) as stop:
+            command_line(*first, *bad, targets="t.csv" if bad else "f.csv")
+        assert stop.value.code == 2
 
 
 def test_sigterm_leaves_nothing_behind(exposure, tmp_path):

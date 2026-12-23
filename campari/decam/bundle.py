@@ -366,7 +366,8 @@ def merge_shards(shards, out_dir, targets, target_kind="sn", names=None, overwri
     dict name -> path of the bundle written (or kept). Targets with no stamp in any shard are omitted.
 
     Shard attributes that are identical in every indexed shard (e.g. recipe, stamp mode, fit radius) are
-    copied to the bundles, together with `shard_set`, a digest of the shards merged. Rows are sorted by
+    copied to the bundles, together with `shard_set`, a digest of the shards merged. A target of kind "fake"
+    must have all its stamps from shards staged with one and the same fake plan, which its bundle records. Rows are sorted by
     (band, mjd, expnum, ccdnum). A (expnum, ccdnum) pair that appears more than once for a target is an error:
     it means two shards of the same exposure were given.
     """
@@ -397,13 +398,14 @@ def merge_shards(shards, out_dir, targets, target_kind="sn", names=None, overwri
                     written[name] = path
         wanted -= set(written)
 
-    per_target = {}
+    per_target, fake_plans = {}, {}
     for sid, rows in index.rows_for(wanted).items():
         part = read_stampset(index.shards[sid], rows=rows)
         row_names = np.char.decode(part.epochs["name"])
         for name in (str(n) for n in np.unique(row_names)):
             if name in wanted:
                 per_target.setdefault(name, []).append(part.select(row_names == name))
+                fake_plans.setdefault(name, set()).add(str(index.attrs[sid].get("fake_plan", "")))
 
     for name, parts in per_target.items():
         merged = StampSet.concatenate(parts)
@@ -417,6 +419,13 @@ def merge_shards(shards, out_dir, targets, target_kind="sn", names=None, overwri
         ra, dec = targets[name]
         kind = target_kind.get(name, "sn") if isinstance(target_kind, dict) else target_kind
         merged.attrs = dict(shared)
+        if kind == "fake":
+            # Real targets do not depend on the fake plan, but a fake's stamps mean nothing without it.
+            plans = fake_plans[name]
+            if len(plans) != 1 or "" in plans:
+                raise ValueError(f"Fake target {name} has stamps from shards with fake plans {sorted(plans)}; "
+                                 "every shard must have been staged with the same plan")
+            merged.attrs["fake_plan"] = next(iter(plans))
         written[name] = write_stampset(out_dir / f"{name}.h5", merged, "bundle", name=name, ra=float(ra),
                                        dec=float(dec), target_kind=kind, recipe=recipe, shard_set=shard_set)
     return written

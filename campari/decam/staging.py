@@ -40,7 +40,7 @@ from contextlib import contextmanager
 import numpy as np
 import pandas as pd
 
-from campari.decam import bundle
+from campari.decam import bundle, fakes, inject
 from campari.decam import targets as tg
 from campari.decam import zeropoint as zpt
 
@@ -556,8 +556,11 @@ def wcs_text(header):
 # ----------------------------------------------------------------------------------------------------
 # One CCD and one exposure
 # ----------------------------------------------------------------------------------------------------
-def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, cache, note, timer):
-    """Stage one CCD. Fills the dictionary `note` for the ledger; returns (StampSet, star table)."""
+def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, cache, note, timer, fake_plan=None):
+    """Stage one CCD. Fills the dictionary `note` for the ledger.
+
+    Returns (StampSet, star table, truth table of the injected fakes or None without a fake plan).
+    """
     from decam_cosmology.calibration import recalibrate as rc
     from decam_cosmology.calibration.catalogs import references
     from decam_cosmology.calibration.passbands import parse_band
@@ -645,6 +648,8 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
         stars["pos_source"] = pos_source[stars["row"].to_numpy()].astype(str)
         stars["coverage"] = smp["coverage"][stars["row"].to_numpy()]
         stars["fit_sky"] = smp["sky"][stars["row"].to_numpy()]
+        # Position at which the star was measured (x and y are its centroid).
+        stars["x_fit"], stars["y_fit"] = sx[stars["row"].to_numpy()], sy[stars["row"].to_numpy()]
         stars.insert(0, "detpos", detpos)
         note.update(zp=round(float(solved.cards["ZPFC0"]), 5), zp_n=solved.nstar, zp_src=solved.ladder,
                     zp_step=solved.cards["FPSFZSTP"], zp_flagged=bool(solved.cards["FPSFZFL"]),
@@ -665,8 +670,23 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
     else:
         note["zp_error"] = zp_error[:200]
 
+    hits = tg.targets_on_ccd(wcs, pixels.shape, targets)
+    is_fake = (hits["kind"] == "fake").to_numpy()
+    injected, truth = pixels, None
+    if fake_plan is not None:
+        with timer.step("fakes"):
+            # A copy of the image: stamps of real targets are cut from the original. The core radius is the one of
+            # STATUS_MASKED_CORE, so that the truth status "masked" and that bit agree.
+            injected, truth = inject.inject_fakes(
+                pixels, mask, model, solved, fakes.fakes_for_exposure(fake_plan, hits[is_fake], mjd, band),
+                sigma=sigma, gain=gain, expnum=int(primary["EXPNUM"]), ccdnum=int(header["CCDNUM"]),
+                stars=stars.copy(),       # find_donors changes the survives_clip column of the table it is given
+                detections=table, saturation=float(header["ESATUR"]), seed=fake_plan.seed, r_fit=recipe.r_fit,
+                mode=recipe.stamp_mode, core_radius=recipe.core_radius_fwhm * summary["fwhm"])
+            truth = truth.assign(detpos=detpos, band=band, mjd=mjd)
+        note["fakes"] = {str(k): int(v) for k, v in truth["status"].value_counts().items()}
+
     with timer.step("stamps"):
-        hits = tg.targets_on_ccd(wcs, pixels.shape, targets)
         size, half = recipe.stamp_size, recipe.stamp_size // 2
         n = len(hits)
         epochs = np.zeros(n, dtype=bundle.EPOCH_DTYPE)
@@ -690,7 +710,7 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
             row["name"], row["xc"], row["yc"] = name, x, y
             row["x0"], row["y0"] = ix - half, iy - half
             row["sky_level"] = sky[iy, ix]
-            images[k], masks[k] = cut_stamp(pixels, mask, ix - half, iy - half, size)
+            images[k], masks[k] = cut_stamp(injected if is_fake[k] else pixels, mask, ix - half, iy - half, size)
             grids[k] = pad_grid(model.model(x + 1.0, y + 1.0), recipe.psf_grid_size)
 
             status = 0
@@ -711,7 +731,7 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
             row["status"] = status
         stamps = bundle.StampSet(epochs, images, masks, grids, [wcs_text(header)] * n)
     note["n_stamps"] = n
-    return stamps, stars
+    return stamps, stars, truth
 
 
 def empty_stampset(recipe):
@@ -720,8 +740,8 @@ def empty_stampset(recipe):
                            np.zeros((0, m, m)), [])
 
 
-def shard_recipe(path):
-    """Recipe id of an existing shard, or None when there is no readable shard at `path`."""
+def shard_identity(path):
+    """(recipe id, fake-plan digest) of an existing shard, or None when there is no readable shard at `path`."""
     import h5py
 
     try:
@@ -730,9 +750,47 @@ def shard_recipe(path):
                 return None
             if not all(name in f for name in ("epochs", "image", "mask", "psf_grid", "wcs")):
                 return None
-            return str(f.attrs["recipe"])
+            return str(f.attrs["recipe"]), str(f.attrs.get("fake_plan", ""))
     except (OSError, KeyError, RuntimeError):
         return None
+
+
+def truth_identity(path):
+    """(recipe id, fake-plan digest) of a truth table, or None when there is no readable one at `path`."""
+    try:
+        attrs = pd.read_parquet(path, columns=["name"]).attrs
+        return attrs["recipe"], attrs["fake_plan"]
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def check_fakes(targets, plan):
+    """Refuse fakes that would not be injected as planned: they would pass for blank sky, unnoticed."""
+    rows = targets[targets["kind"] == "fake"]
+    if plan is None:
+        if len(rows):
+            raise ValueError(f"the target list holds {len(rows)} fakes but no fake plan was given")
+        return
+    table = plan.table.set_index("name")
+    unknown = rows.loc[~rows["name"].isin(table.index), "name"].tolist()
+    if unknown:
+        raise ValueError(f"{len(unknown)} fakes are not in the plan {plan.digest}, e.g. {unknown[:3]}")
+    planned = table.loc[rows["name"]]
+    off = 3600 * tg._separation(rows["ra"], rows["dec"], planned["ra"], planned["dec"])
+    if len(rows) and off.max() > 1e-3:
+        raise ValueError(f"fakes of the target list lie up to {off.max():.3g} arcsec from their planned position")
+
+
+def write_parquet(path, table):
+    """Write a table to `path` atomically."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        table.to_parquet(tmp, index=False)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def stage_exposure(exposure, targets, out_path, recipe=None, **options):
@@ -748,6 +806,9 @@ def stage_exposure(exposure, targets, out_path, recipe=None, **options):
     tmpdir : node-local scratch space, default $TMPDIR or /tmp
     star_table_path : also write the calibration-star residuals of all CCDs to this parquet file
     cache : decam_cosmology CatalogConeCache to share between exposures
+    fake_plan : campari.decam.fakes.FakePlan. Its fakes among the targets are injected into a copy of each CCD and
+        their stamps cut from it. Required when the target table holds fakes
+    truth_path : parquet file for the truth of the fakes, required with a plan
     progress : called as progress(detpos, ledger entry) when a CCD is finished
 
     Returns the ledger. CCDs that fail a quality rule are recorded there and left out of the shard. Any other
@@ -762,10 +823,13 @@ def stage_exposure(exposure, targets, out_path, recipe=None, **options):
 
 
 def _stage_exposure(exposure, targets, out_path, recipe=None, *, detectors=None, tmpdir=None, star_table_path=None,
-                    cache=None, progress=None):
+                    cache=None, progress=None, fake_plan=None, truth_path=None):
     from decam_cosmology.calibration.passbands import parse_band
     from decam_cosmology.pixels.brighter_fatter import clear_dq_cache
 
+    check_fakes(targets, fake_plan)
+    if fake_plan is not None and truth_path is None:
+        raise ValueError("staging with a fake plan needs truth_path")
     recipe = recipe or Recipe()
     config = recipe.config()
     cache = cache or make_catalogue_cache()
@@ -776,7 +840,7 @@ def _stage_exposure(exposure, targets, out_path, recipe=None, *, detectors=None,
         exposure = table.iloc[0]
     t0 = time.perf_counter()
     ledger = {"ccds": {}, "recipe": recipe.describe()}
-    parts, star_tables = [], []
+    parts, star_tables, truths = [], [], []
     work = pathlib.Path(tempfile.mkdtemp(prefix="smpstage_", dir=tmpdir or os.environ.get("TMPDIR") or "/tmp"))
     old_tempdir, tempfile.tempdir = tempfile.tempdir, str(work)   # PSFEx working files of the package
     try:
@@ -799,10 +863,11 @@ def _stage_exposure(exposure, targets, out_path, recipe=None, *, detectors=None,
             ccd_work = work / detpos
             ccd_work.mkdir()
             try:
-                stamps, stars = stage_ccd(image, stem, ext, detpos, primary, targets, ccd_work, recipe, config,
-                                          cache, note, timer)
+                stamps, stars, truth = stage_ccd(image, stem, ext, detpos, primary, targets, ccd_work, recipe, config,
+                                                 cache, note, timer, fake_plan)
                 parts.append(stamps)
                 star_tables.append(stars)
+                truths.append(truth)
             except CCDRefused as exc:
                 note.update(status=exc.status, reason=str(exc)[:300])
             except Exception:
@@ -820,18 +885,19 @@ def _stage_exposure(exposure, targets, out_path, recipe=None, *, detectors=None,
         if star_table_path is not None:
             filled = [s for s in star_tables if len(s)]
             if filled:
-                path = pathlib.Path(star_table_path)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-                try:
-                    pd.concat(filled, ignore_index=True).assign(expnum=expnum, band=band).to_parquet(tmp, index=False)
-                    os.replace(tmp, path)
-                finally:
-                    tmp.unlink(missing_ok=True)
+                write_parquet(star_table_path,
+                              pd.concat(filled, ignore_index=True).assign(expnum=expnum, band=band))
+        if fake_plan is not None:
+            # Before the shard: a shard with fakes never exists without their truth.
+            truth = pd.concat([inject.truth_table([]).assign(detpos="", band="", mjd=np.nan), *truths],
+                              ignore_index=True)
+            truth.attrs = {"recipe": recipe.id, "fake_plan": fake_plan.digest, "expnum": expnum}
+            write_parquet(truth_path, truth)
         # The fit stage checks its own PSF mode, fit radius and mask rule against these attributes.
         bundle.write_stampset(out_path, stamps, "shard", expnum=expnum, band=band, recipe=recipe.id,
                               stamp_mode=recipe.stamp_mode, r_fit=float(recipe.r_fit),
                               ignored_dq_codes=list(zpt.IGNORED_CODES),
+                              fake_plan=fake_plan.digest if fake_plan is not None else "",
                               ledger=json.loads(json.dumps(ledger, default=float)),
                               **program_versions(str(config.paths.sfft_root)))
     finally:
@@ -868,14 +934,23 @@ def main(argv=None):
     parser.add_argument("--catalogue-cache", help="directory where processes share the reference-catalogue cones")
     parser.add_argument("--detectors", nargs="+", metavar="CCD", help="only these CCDs, e.g. N10 S20 (for tests)")
     parser.add_argument("--recipe", help="YAML file overriding Recipe fields")
+    parser.add_argument("--fake-plan", help="directory written by campari.decam.fakes: inject its fakes")
     parser.add_argument("--tmpdir", help="node-local scratch space (default $TMPDIR or /tmp)")
     parser.add_argument("--overwrite", action="store_true", help="redo every exposure whose shard exists")
     parser.add_argument("--restage-mismatched", action="store_true",
-                        help="redo exposures whose shard was staged with another recipe")
+                        help="redo exposures whose shard was staged with another recipe or fake plan")
     args = parser.parse_args(argv)
 
     recipe = Recipe.from_yaml(args.recipe) if args.recipe else Recipe()
     targets = tg.read_targets(args.targets)
+    plan = fakes.read_plan(args.fake_plan) if args.fake_plan else None
+    try:
+        check_fakes(targets, plan)
+        lost = 0 if plan is None else len(plan.table) - (targets["kind"] == "fake").sum()
+        if lost:
+            raise ValueError(f"{lost} fakes of the plan are not in the target list")
+    except ValueError as exc:
+        parser.error(f"{args.targets}: {exc}")
     exposures = tg.read_exposures(args.exposures)
     if args.expnum:
         unknown = sorted(set(args.expnum) - set(exposures["expnum"]))
@@ -884,14 +959,14 @@ def main(argv=None):
         exposures = exposures[exposures["expnum"].isin(args.expnum)]
     out_dir = pathlib.Path(args.out_dir)
     with clean_exit_on_sigterm():
-        return run(exposures, targets, out_dir, recipe, args)
+        return run(exposures, targets, out_dir, recipe, args, plan)
 
 
-def run(exposures, targets, out_dir, recipe, args):
+def run(exposures, targets, out_dir, recipe, args, plan=None):
     """Stage every exposure of a table; returns the exit code of the command line.
 
-    0: every exposure has a shard of this recipe. EXIT_FAILED: at least one exposure failed.
-    EXIT_MISMATCH: none failed, but shards of another recipe were found and left alone.
+    0: every exposure has a shard of this recipe and fake plan. EXIT_FAILED: at least one exposure failed.
+    EXIT_MISMATCH: none failed, but shards of another recipe or fake plan were found and left alone.
     """
     def progress(detpos, note):
         seconds = sum(note["seconds"].values())
@@ -900,33 +975,44 @@ def run(exposures, targets, out_dir, recipe, args):
 
     print(f"recipe {recipe.id}: {len(exposures)} exposures, {len(targets)} targets", flush=True)
 
+    if plan is not None:
+        print(f"fake plan {plan.digest}: {len(plan.table)} fakes", flush=True)
+    wanted = (recipe.id, plan.digest if plan is not None else "")
     cache = make_catalogue_cache(args.catalogue_cache)
     failed, mismatched = [], []
     for _, exposure in exposures.iterrows():
         expnum = int(exposure["expnum"])
         shard = out_dir / f"shard_{expnum}.h5"
+        truth = out_dir / "fakes" / f"faketruth_{expnum}.parquet"
         if shard.exists() and not args.overwrite:
-            found = shard_recipe(shard)
-            if found == recipe.id:
+            found = shard_identity(shard)
+            if found == wanted and (plan is None or truth_identity(truth) == wanted):
                 print(f"{expnum}: shard exists, skipped", flush=True)
                 continue
             if found is None:
                 print(f"{expnum}: existing shard is unreadable, staging again", flush=True)
-            elif args.restage_mismatched:
-                print(f"{expnum}: shard of recipe {found}, staging again", flush=True)
+            elif found == wanted:
+                print(f"{expnum}: truth of the fakes is missing, staging again", flush=True)
             else:
-                mismatched.append(expnum)
-                print(f"{expnum}: RECIPE MISMATCH, shard of recipe {found} left alone", flush=True)
-                continue
+                what = f"shard of recipe {found[0]}, fake plan {found[1] or 'none'}"
+                if not args.restage_mismatched:
+                    mismatched.append(expnum)
+                    kind = "RECIPE" if found[0] != wanted[0] else "FAKE PLAN"
+                    print(f"{expnum}: {kind} MISMATCH, {what} left alone", flush=True)
+                    continue
+                print(f"{expnum}: {what}, staging again", flush=True)
         print(f"{expnum}: started", flush=True)
         try:
             ledger = stage_exposure(exposure, targets, shard, recipe, tmpdir=args.tmpdir, detectors=args.detectors,
-                                    progress=progress, cache=cache,
+                                    progress=progress, cache=cache, fake_plan=plan,
+                                    truth_path=truth if plan is not None else None,
                                     star_table_path=out_dir / "zpstars" / f"zpstars_{expnum}.parquet")
         except Exception:
             failed.append(expnum)
             print(f"{expnum}: FAILED\n{traceback.format_exc()}", file=sys.stderr, flush=True)
             continue
+        if plan is None:
+            truth.unlink(missing_ok=True)      # of a shard with fakes that was just replaced
         ccds = ledger["ccds"].values()
         n_ok = sum(c["status"] == "ok" for c in ccds)
         n_stamps = sum(c.get("n_stamps", 0) for c in ccds)
@@ -934,8 +1020,8 @@ def run(exposures, targets, out_dir, recipe, args):
     if failed:
         print(f"{len(failed)} exposures failed: {failed}", file=sys.stderr)
     if mismatched:
-        print(f"{len(mismatched)} shards of another recipe (use --restage-mismatched to redo them): {mismatched}",
-              file=sys.stderr)
+        print(f"{len(mismatched)} shards of another recipe or fake plan (use --restage-mismatched to redo them): "
+              f"{mismatched}", file=sys.stderr)
     return EXIT_FAILED if failed else EXIT_MISMATCH if mismatched else 0
 
 
