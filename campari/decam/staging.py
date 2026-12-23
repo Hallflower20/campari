@@ -47,6 +47,8 @@ from campari.decam import zeropoint as zpt
 EXIT_FAILED, EXIT_MISMATCH = 1, 3
 IDENTITY_LABELS = {"recipe": "recipe", "fake_plan": "fake plan", "targets_digest": "target list",
                    "detectors": "CCD selection"}
+# Recipe fields that are left out of the id while they have their default value.
+LATER_OPTIONS = ("ast_max_loss_mmag", "zp_few_stars", "zp_few_err_mag")
 PRELOAD_RADIUS = 1.45    # degrees: the field of view, a CCD cone, and the rounding of the centre
 PRELOAD_MIN_CCDS = 8     # below this, reading catalogues CCD by CCD is cheaper
 STAGING_VERSION = 1      # raise when the staging algorithm changes: it enters the recipe id
@@ -119,6 +121,13 @@ class Recipe:
     detect_minarea: int = 5
     deblend_mincont: float = 0.005
 
+    # Options added after shards had been made with this recipe. They enter the id only when they are not at their
+    # default, which is the behaviour from before they existed.
+    ast_max_loss_mmag: float = 0.0    # > 0: STATUS_AST_POOR when the registration error costs more flux than this,
+    #                                   see RegistrationError; replaces ast_rms_max_px
+    zp_few_stars: int = 0             # zeropoints from fewer standards than this get zp_few_err_mag added to their
+    zp_few_err_mag: float = 0.0       # error, in quadrature: the quoted error is too small for them
+
     def __post_init__(self):
         object.__setattr__(self, "excluded_detectors", tuple(self.excluded_detectors))
         for name in ("stamp_size", "psf_grid_size"):
@@ -153,6 +162,9 @@ class Recipe:
 
         cfg = self.config()
         out = dataclasses.asdict(self)
+        for field in dataclasses.fields(self):
+            if field.name in LATER_OPTIONS and out[field.name] == field.default:
+                del out[field.name]
         out["excluded_detectors"] = sorted(self.excluded_detectors)
         out.update(
             staging_version=STAGING_VERSION, package=decam_cosmology.__version__,
@@ -432,6 +444,74 @@ def register(header, detections, gaia, mask, mask_header, config):
     return sol
 
 
+@dataclasses.dataclass
+class RegistrationError:
+    """Error of the position that the registered WCS assigns to a point of the CCD.
+
+    Two parts, both two-dimensional (x and y together), in pixels:
+
+    * `coherent`: what the fitted shift or affine map leaves unmodelled. It is the scatter of the matched stars
+      after their centroid noise has been taken out, mostly image motion by the atmosphere, which is large in short
+      exposures. It does not average down with the number of stars, because it is a real displacement at the target;
+    * the standard error of the fitted map at the point, from the scatter of all stars and the fit's design.
+
+    The package's ASTRMS (median residuals in 8 cells) is no substitute: it is 0 when no cell holds 3 stars.
+    """
+
+    n: int                  # matched stars
+    coherent: float
+    scatter: float          # rms residual of the matched stars, corrected for the fitted parameters
+    affine: bool
+    x: np.ndarray           # their 0-based positions
+    y: np.ndarray
+
+    CENTROID_NOISE = 0.75   # per axis, in units of FWHM / SNR_WIN; measured on Gaia stars of 853 DES exposures
+
+    @classmethod
+    def measure(cls, header, detections, gaia, mask, model):
+        """From the detections that a registered CCD header places on Gaia stars; None with fewer than 4."""
+        from decam_cosmology.calibration.astrometry import match_pixels, select_astrometric_sources
+
+        x, y, _ = select_astrometric_sources(detections, mask=mask)
+        gx, gy = tg.as_wcs(header).all_world2pix(gaia["ra"].to_numpy(), gaia["dec"].to_numpy(), 1, quiet=True)
+        found = match_pixels(x, y, gx, gy)
+        if len(found) < 4:
+            return None
+        row = np.array([np.argmin(np.hypot(detections["XWIN_IMAGE"] - a, detections["YWIN_IMAGE"] - b))
+                        for a, b in zip(found[:, 0] + found[:, 2], found[:, 1] + found[:, 3])])
+        noise2 = 2 * (cls.CENTROID_NOISE * np.median(detections["FWHM_IMAGE"][row]) / detections["SNR_WIN"][row])**2
+        r2 = found[:, 2]**2 + found[:, 3]**2
+        typical = np.median(r2)
+        keep = r2 <= 13 * typical                 # drops mismatches; 1 in 8,000 for Gaussian errors
+        affine = model != "shift"
+        free = 6 if affine else 2
+        r2 = r2 * 2 * len(r2) / max(2 * len(r2) - free, 1)
+        variance = typical
+        for _ in range(20):                       # weights that are optimal for the variance itself
+            weight = keep / (noise2 + max(variance, 1e-4))**2
+            variance = max(float(np.sum(weight * (r2 - noise2)) / weight.sum()), 0.0)
+        return cls(len(found), float(np.sqrt(variance)), float(np.sqrt(r2[keep].mean())), affine,
+                   found[:, 0] - 1, found[:, 1] - 1)
+
+    def at(self, x, y):
+        """rms error of the position at 0-based (x, y), pixels."""
+        x, y = np.atleast_1d(np.asarray(x, float)), np.atleast_1d(np.asarray(y, float))
+        if self.affine:
+            def design(u, v):
+                return np.column_stack([np.ones(len(u)), (u - 1023) / 1023, (v - 2047) / 2047])
+
+            stars, here = design(self.x, self.y), design(x, y)
+            leverage = np.einsum("ij,jk,ik->i", here, np.linalg.pinv(stars.T @ stars), here)
+        else:
+            leverage = np.full(len(x), 1 / self.n)
+        return np.sqrt(self.coherent**2 + self.scatter**2 * leverage)
+
+
+def flux_loss_mmag(position_error, fwhm):
+    """Mean loss of a forced flux when the position is off by an rms `position_error` (two-dimensional, pixels)."""
+    return 1e3 * zpt.MAG_ERR * np.asarray(position_error, float)**2 / (4 * (fwhm / 2.3548)**2)
+
+
 def pick_psf_stars(table, refs_by_survey, recipe, adapted=False):
     """Rows of the detection table on which PSFEx is trained.
 
@@ -656,6 +736,7 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
         ast_rms = float(header["ASTRMS"])
         wcs = tg.as_wcs(header)
         table["XWIN_WORLD"], table["YWIN_WORLD"] = wcs.all_pix2world(table["XWIN_IMAGE"], table["YWIN_IMAGE"], 1)
+        registration = RegistrationError.measure(header, table, gaia, mask, solution["model"])
     note.update(ast_rms=round(ast_rms, 4), ast_scatter=round(float(header["ASTSCAT"]), 4), ast_n=int(solution["n"]),
                 ast_route=solution["rescue"])
 
@@ -751,6 +832,17 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
             truth = truth.assign(detpos=detpos, band=band, mjd=mjd)
         note["fakes"] = {str(k): int(v) for k, v in truth["status"].value_counts().items()}
 
+    # Expected flux loss at each target from the error of the registration; NaN when it could not be measured.
+    ast_error = (registration.at(hits["x"], hits["y"]) if registration is not None and len(hits)
+                 else np.full(len(hits), np.nan))
+    ast_loss = flux_loss_mmag(ast_error, summary["fwhm"])
+    if registration is not None:
+        note.update(ast_matched=registration.n, ast_coherent=round(registration.coherent, 4))
+    if np.isfinite(ast_loss).any():
+        note["ast_loss_mmag"] = round(float(np.nanmax(ast_loss)), 3)
+    if recipe.ast_max_loss_mmag > 0:
+        note["ast_error_px"] = {name: round(float(v), 4) for name, v in zip(hits["name"], ast_error)}
+
     with timer.step("stamps"):
         size, half = recipe.stamp_size, recipe.stamp_size // 2
         n = len(hits)
@@ -783,11 +875,15 @@ def stage_ccd(image, stem, ext, detpos, primary, targets, work, recipe, config, 
                 status |= bundle.STATUS_PARTIAL
             if solved is not None:
                 row["zp"], row["zp_err"] = (float(v) for v in solved.at(x, y))
+                if solved.nstar < recipe.zp_few_stars:
+                    row["zp_err"] = np.hypot(row["zp_err"], recipe.zp_few_err_mag)
             if pipe_zp is not None:
                 row["zp_pipe"] = float(pipe_zp.at(x, y)[0])
             if not np.isfinite(row["zp"]):
                 status |= bundle.STATUS_ZP_FAILED
-            if not ast_rms <= recipe.ast_rms_max_px:
+            good_position = (ast_loss[k] <= recipe.ast_max_loss_mmag if recipe.ast_max_loss_mmag > 0
+                             else ast_rms <= recipe.ast_rms_max_px)
+            if not good_position:
                 status |= bundle.STATUS_AST_POOR
             jj, ii = np.mgrid[:size, :size]
             core = np.hypot(ii + ix - half - x, jj + iy - half - y) <= recipe.core_radius_fwhm * summary["fwhm"]

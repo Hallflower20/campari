@@ -35,6 +35,23 @@ def test_recipe_id_is_stable_and_sensitive():
         staging.Recipe(stamp_size=64)
 
 
+def test_later_options_leave_the_default_id_alone():
+    """Shards made before these options existed must stay valid: at their defaults they are not in the recipe."""
+    default = staging.Recipe().describe()
+    assert not set(staging.LATER_OPTIONS) & set(default)
+    assert staging.Recipe(ast_max_loss_mmag=0.0, zp_few_stars=0, zp_few_err_mag=0.0).id == staging.Recipe().id
+    changed = {staging.Recipe(ast_max_loss_mmag=5.0).id, staging.Recipe(zp_few_stars=15).id,
+               staging.Recipe(zp_few_err_mag=0.01).id, staging.Recipe().id}
+    assert len(changed) == 4
+    # The keys of the recipe behind the DES pilot, SMPSTAGE1_d48cada92778.
+    assert set(default) == {
+        "stamp_size", "stamp_mode", "r_fit", "psf_grid_size", "reference_order", "gaia_release", "gaia_g_max",
+        "sky_back_size", "excluded_detectors", "ast_rms_max_px", "core_radius_fwhm", "psf_min_stars",
+        "psf_degree2_stars", "psf_degree1_stars", "psf_adapt_fwhm_px", "detect_thresh", "detect_minarea",
+        "deblend_mincont", "staging_version", "package", "package_digest", "calver", "bf", "sky_cp_mask", "dq_table",
+        "dq_desdm_star", "dq_v40", "dq_refuse", "dq_ignored", "zp_floor"}
+
+
 def test_recipe_ignores_pipeline_environment_variables(monkeypatch):
     before = staging.Recipe().id
     monkeypatch.setenv("FPSF_PHOT_STAMP", "clip")
@@ -216,6 +233,46 @@ def test_broad_psf_is_refused_before_the_full_fit(monkeypatch, tmp_path):
             assert stop.value.status == "psf_too_broad"
             expected = [0]                      # the adapted cuts were in use already: no second attempt
         assert built == expected
+
+
+def registration_case(rng, n, jitter, snr=30.0, fwhm=4.5):
+    """Detections of n stars that lie off their Gaia positions by atmospheric jitter and centroid noise."""
+    header = ccd_header()
+    x, y = rng.uniform(20, 2020, n), rng.uniform(20, 4070, n)
+    ra, dec = tg.as_wcs(header).all_pix2world(x, y, 1)
+    snr = np.full(n, snr) * rng.uniform(1, 5, n)
+    noise = staging.RegistrationError.CENTROID_NOISE * fwhm / snr
+    table = {"XWIN_IMAGE": x + rng.normal(0, jitter, n) + rng.normal(0, noise),
+             "YWIN_IMAGE": y + rng.normal(0, jitter, n) + rng.normal(0, noise), "FLAGS": np.zeros(n, int),
+             "SNR_WIN": snr, "ELONGATION": np.full(n, 1.05), "FWHM_IMAGE": np.full(n, fwhm)}
+    return header, table, pd.DataFrame({"ra": ra, "dec": dec})
+
+
+@pytest.mark.parametrize("n,jitter", [(300, 0.0), (300, 0.1), (300, 0.25), (12, 0.1)])
+def test_registration_error_separates_jitter_from_centroid_noise(n, jitter):
+    rng = np.random.default_rng(4)
+    found = []
+    for _ in range(3 if n > 100 else 60):
+        header, table, gaia = registration_case(rng, n, jitter)
+        error = staging.RegistrationError.measure(header, table, gaia, None, "shift")
+        found.append(error.coherent**2)
+        assert error.n > 0.9 * n
+    # The scatter around the true position still holds the 2 parameters that are corrected for.
+    assert abs(np.mean(found) - 2 * jitter**2) < 0.15 * 2 * jitter**2 + 2e-4
+
+
+def test_registration_error_grows_away_from_the_stars():
+    rng = np.random.default_rng(5)
+    header, table, gaia = registration_case(rng, 40, 0.1)
+    affine = staging.RegistrationError.measure(header, table, gaia, None, "affine")
+    centre, corner = affine.at([1023, 0], [2047, 0])
+    assert affine.coherent < centre < corner
+    shift = staging.RegistrationError.measure(header, table, gaia, None, "shift")
+    np.testing.assert_allclose(shift.at([1023, 0], [2047, 0]),
+                               np.sqrt(shift.coherent**2 + shift.scatter**2 / shift.n))
+    assert staging.RegistrationError.measure(header, table, gaia.iloc[:3], None, "shift") is None
+    # 0.3 px in 4.5 px seeing: 1085.7 * 0.09 / (4 * 1.911^2) mmag
+    assert abs(staging.flux_loss_mmag(0.3, 4.5) - 6.69) < 0.01
 
 
 def test_registration_failures(monkeypatch):
@@ -402,6 +459,24 @@ def test_failed_registration_costs_one_ccd(exposure, catalogues, tmp_path, monke
     assert "Only 7 matched stars" in ledger["ccds"]["N10"]["reason"]
     assert ledger["ccds"]["N11"]["status"] == "mask_refused"      # the exposure went on
     assert len(bundle.read_stampset(tmp_path / "s.h5")) == 0
+
+
+def test_position_error_and_few_star_options(exposure, catalogues, tmp_path):
+    def stage(name, **options):
+        ledger = staging.stage_exposure(exposure, exposure["targets"], tmp_path / name, staging.Recipe(**options),
+                                        tmpdir=tmp_path, detectors=["N10"])
+        return ledger["ccds"]["N10"], bundle.read_stampset(tmp_path / name).epochs
+
+    note, plain = stage("a.h5")
+    assert note["ast_matched"] > 60 and note["ast_coherent"] < 0.1 and 0 < note["ast_loss_mmag"] < 1
+    assert not (plain["status"] & bundle.STATUS_AST_POOR).any()
+    loose, epochs = stage("b.h5", ast_max_loss_mmag=5.0, ast_rms_max_px=1e-6)      # the pixel limit is not used
+    assert not (epochs["status"] & bundle.STATUS_AST_POOR).any()
+    assert len(loose["ast_error_px"]) == len(epochs)
+    _, epochs = stage("c.h5", ast_max_loss_mmag=1e-6, zp_few_stars=1000, zp_few_err_mag=0.02)
+    assert (epochs["status"] & bundle.STATUS_AST_POOR).all()
+    np.testing.assert_allclose(epochs["zp_err"], np.hypot(plain["zp_err"], 0.02))
+    np.testing.assert_array_equal(epochs["zp"], plain["zp"])
 
 
 def test_unknown_mask_version_refuses_the_ccd(exposure, catalogues, tmp_path, monkeypatch):

@@ -1,0 +1,33 @@
+# Staging recipe for DEBASS (mostly 15 s exposures, often off the DES footprint).
+# Use: python -m campari.decam.staging --recipe decam_runs/debass/recipe.yaml ...
+# Fields not listed keep the defaults of campari.decam.staging.Recipe, the recipe of the DES pilot.
+#
+# Evidence: 50 DEBASS 15 s CCDs staged for the purpose (griz, 9 to 992 PSF stars; shards, star tables and held-out
+# experiments in /pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/dev/debass_stars), and the calibration stars of 853 DES
+# pilot exposures (10,230 CCDs). No supernova flux was used for any value.
+
+# Drop an epoch when the error of its registration costs more than 5 mmag of flux on average, instead of when the
+# package's ASTRMS exceeds 0.10 px. The error at the target is measured (staging.RegistrationError): image motion that
+# the registration cannot model, plus the standard error of the fit. Loss = 1086 mmag * error^2 / (4 sigma_psf^2).
+#   - Prediction: on Gaia stars left out of the registration the squared error is 1.10 +- 0.02 times the predicted one.
+#   - Consequence: forced fluxes at catalogue positions are low by 1.10 times the loss formula (44 CCDs, correlation
+#     0.94). The zeropoint stars lose flux in the same way, so the mean cancels and what is left is scatter of at most
+#     this size.
+#   - Cost of the old rule: 0.10 px in 5 px seeing is a loss of 0.6 mmag. It flags 15 of the 50 CCDs (chosen to include
+#     bad ones), this rule 2. On the 10 s exposures of the DES pilot it flags 41 per cent, this rule 1.3 per cent.
+#   - 5 mmag is about the zeropoint error of a 15 s CCD with 20 to 50 standards.
+ast_max_loss_mmag: 5.0
+
+# With fewer than 20 standards, the number below which the zeropoint driver leaves its normal solution, add 8 mmag to
+# the zeropoint error in quadrature. Held-out Gaia stars calibrated with zeropoints from 10 to 19 standards scatter 1.2
+# to 1.3 times more than their quoted errors allow; with this term the ratio is 0.9 to 1.0 (41 CCDs, 379 trials).
+# The calibration itself stays unbiased within 4 mmag, so such CCDs are kept, with a larger error.
+zp_few_stars: 20
+zp_few_err_mag: 0.008
+
+# Left at their defaults on purpose:
+#   psf_min_stars 5          A PSF from 6 to 12 stars adds about 9 mmag of zeropoint scatter against 3 to 4 mmag from 30
+#                            or more: PSF errors cancel between the calibration stars and the supernova.
+#   psf_degree1_stars 20     Degree 0 or 1 with 18 to 45 stars: no significant difference (paired, 29 CCDs).
+#   ast_rms_max_px 0.10      Not used while ast_max_loss_mmag is positive.
+#   reference_order          des-dr11-dr10-ps1, the ladder of the SFFT baseline this survey is compared with.
