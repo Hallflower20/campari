@@ -1,6 +1,8 @@
 """Fitting the transient's position inside the scene model."""
 
 import json
+import pathlib
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -10,7 +12,7 @@ from astropy.io import fits
 from campari.decam import fit_batch as fb
 from campari.decam import runner
 from campari.decam.bundle import StampSet, write_stampset
-from campari.decam.position import PositionSettings
+from campari.decam.position import PositionSettings, light_curve_widths
 from campari.decam.runner import fit_bands, fit_stampset, load_covariance
 from campari.decam.simulate import PIXEL_SCALE, simulate_stampset, triangle_lightcurve
 from campari.solver import SceneAccumulator
@@ -240,6 +242,73 @@ def test_poorly_constrained_and_out_of_bounds():
     assert_kept(fit, stampset, far, "out_of_bounds", SMALL)
 
 
+def test_gate_after_the_fit():
+    """A source that only passes the S/N limit at its true position is moved; blank sky is not."""
+    after = SMALL | {POSITION + "gate_after_fit": True}
+    start, expected = shifted(1.9)
+    stampset, truth = simulate(seed=23, light=triangle_lightcurve(24.0, 100.0, 130.0, 200.0))
+    before = fit_stampset(stampset, "r", *WINDOW, overrides=SMALL, fit_position=True, **start)
+    assert_kept(before, stampset, start, "low_snr", SMALL)
+    fit = fit_stampset(stampset, "r", *WINDOW, overrides=after, fit_position=True, **start)
+    assert before.position.total_snr < 15 < fit.position.total_snr
+    assert fit.position.status == "converged"
+    error = np.array(fit.position.offset) - expected
+    assert error @ np.linalg.solve(fit.position.cov, error) < 13.8
+    assert amplitude_error(before, truth) < -0.15 and abs(amplitude_error(fit, truth)) < 0.15
+
+    blank, _ = simulate(seed=20, light=None)
+    fit = fit_stampset(blank, "r", *WINDOW, overrides=after, fit_position=True, **start)
+    assert_kept(fit, blank, start, "low_snr", after)
+    assert fit.position.cov is not None and fit.position.fitted_offset != (0.0, 0.0)
+
+
+@pytest.mark.parametrize("days", [0, 20])
+def test_a_wider_limit_reaches_further(days):
+    start, expected = shifted(2.6)
+    stampset, truth = simulate(noiseless=True)
+    wide = SMALL | {POSITION + "max_offset_px": 3.5, POSITION + "light_curve_days": days}
+    fit = fit_stampset(stampset, "r", *WINDOW, overrides=wide, fit_position=True, **start)
+    assert fit.position.status == "converged"
+    np.testing.assert_allclose(fit.position.offset, expected, atol=0.02 * PIXEL_SCALE)
+    assert abs(amplitude_error(fit, truth)) < 2e-3
+
+
+def test_light_curve_widths():
+    """Epochs count by the light their neighbours show, never by their own flux."""
+    flux, sigma = np.array([10.0, 10.0, 10.0, 0.0, 0.0, 50.0]), np.array([1.0, 1.0, 1.0, 1.0, np.inf, 1.0])
+    mjd = np.array([0.0, 1.0, 2.0, 50.0, 51.0, 200.0])
+    solution = SimpleNamespace(flux=flux, flux_sigma=sigma)
+    widths = light_curve_widths(solution, mjd, 5.0)
+    np.testing.assert_allclose(widths[:3], np.sqrt(100 - 0.5))
+    assert widths[4] == 0 and np.isinf(widths[[3, 5]]).all()  # no measured neighbour
+    solution.flux = flux + np.array([99.0, 0, 0, 0, 0, 0])
+    assert light_curve_widths(solution, mjd, 5.0)[0] == widths[0]
+
+
+def test_epochs_without_light_add_noise_unless_weighted():
+    """The quoted covariance is right with and without the weights, and smaller with them. No bias to the start."""
+    rng = np.random.default_rng(5)
+    mjds = np.concatenate([np.linspace(0, 90, 12), np.sort(rng.uniform(101, 700, 110))])
+    start, expected = shifted(1.0, angle=0.0)
+    errors, sigmas = {0: [], 30: []}, {0: [], 30: []}
+    for seed in range(8):
+        stampset, _ = simulate(seed=300 + seed, mjds=mjds, light=lambda mjd: 10.0 * ((mjd > 101) & (mjd < 200)))
+        for days in errors:
+            loose = SMALL | {POSITION + "light_curve_days": days, POSITION + "min_total_snr": 0,
+                             POSITION + "max_sigma_px": 9, POSITION + "max_offset_px": 9}
+            position = fit_stampset(stampset, "r", 100.0, 701.0, overrides=loose, fit_position=True, **start).position
+            errors[days].append((np.array(position.fitted_offset) - expected) / PIXEL_SCALE)
+            sigmas[days].append(np.sqrt(np.trace(position.cov - position.cov_registration) / 2) / PIXEL_SCALE)
+    scatter = {days: np.sqrt(np.mean(np.square(e))) for days, e in errors.items()}
+    quoted = {days: np.sqrt(np.mean(np.square(s))) for days, s in sigmas.items()}
+    print(f"\nposition error per axis in px, 0: unweighted, 30: weighted. found {scatter}, quoted {quoted}")
+    assert quoted[30] < 0.85 * quoted[0] and scatter[30] < scatter[0]
+    for days in errors:  # 16 numbers
+        assert 0.6 < scatter[days] / quoted[days] < 1.45
+        # the prior leaves a fraction of about (error / 1 px)^2 of the 1 px
+        assert abs(np.mean(errors[days], axis=0)[0]) < 3 * quoted[days] / np.sqrt(8) + quoted[days] ** 2
+
+
 def test_uncertainty_grows_when_the_scene_is_poorly_known():
     """On a compact nucleus with few epochs without the transient, the position is confused with the static scene."""
     sigma, chi2 = [], []
@@ -284,6 +353,9 @@ def test_settings():
     assert PositionSettings.from_config({"min_epochs": "4", "prior_sigma_px": 2}).min_epochs == 4
     with pytest.raises(ValueError, match="Unknown"):
         PositionSettings.from_config({"min_snr": 4})
+    with pytest.raises(ValueError, match="gate_after_fit"):
+        PositionSettings.from_config({"gate_after_fit": "false"})
+    assert PositionSettings.from_config({"gate_after_fit": True}).gate_after_fit is True
     with runner.campari_config() as cfg:  # the shipped values are the documented defaults
         options = cfg.value("photometry.campari.decam.position")
     assert PositionSettings.from_config(options) == PositionSettings()
@@ -346,3 +418,30 @@ def test_joint_reruns_all_bands_together(batch):
     assert actions() == ["kept", "kept", "skipped"]
     (folder / "joint" / "bright_g.json").unlink()
     assert actions() == ["done", "done", "skipped"]
+
+
+def test_known_shift_for_validation(batch):
+    run, folder = batch
+    run = run | {"names": ["bright"], "fit_position": "joint"}
+    shift = (1.0, -0.5)
+    plain = fb.fit_batch(**run, out_dir=folder / "plain").set_index("band")
+    moved = fb.fit_batch(**run, out_dir=folder / "moved", validate_position_shift_px=shift).set_index("band")
+    assert (moved["validation_error_east_px"]["g"], moved["validation_error_north_px"]["g"]) == shift
+    # The fitted position is the same, so the offset from the input changes by the shift.
+    change = (moved["pos_east_arcsec"] - plain["pos_east_arcsec"])["g"] / PIXEL_SCALE
+    assert change == pytest.approx(-shift[0], abs=0.05)
+    recorded = [json.loads((folder / d / fb.CONFIG_FILE).read_text())["photometry.campari"] for d in ("plain", "moved")]
+    assert "validate_position_shift_px" not in recorded[0] and recorded[1]["validate_position_shift_px"] == list(shift)
+
+
+PILOT_FITS = pathlib.Path("/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/pilot_s1_c3/fits") / fb.CONFIG_FILE
+
+
+@pytest.mark.skipif(not PILOT_FITS.exists(), reason="needs the pilot's fits")
+def test_the_packaged_config_keeps_the_digest_of_existing_fits():
+    """A new live key in decam_config.yaml, whatever its value, would shut every existing directory to the code."""
+    recorded = json.loads(PILOT_FITS.read_text())
+    enabled = {f"{CAMPARI}decam.{part}.enabled": True for part in ("reject", "error_model")}
+    settings, digest = fb.effective_config(overrides=enabled, fit_position="joint")
+    assert settings == recorded["photometry.campari"]
+    assert digest == recorded["config_digest"]

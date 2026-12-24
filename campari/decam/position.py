@@ -16,6 +16,19 @@ unit of (S/N)^2 per epoch. With S the total S/N of n epochs, it overstates the c
 r = (S^2 + n) / S^2, and the noise of the gradient is larger by the same factor than for known fluxes. The
 covariance is therefore the inverse of fisher / r^2 (plus the prior).
 
+That is r / (what known fluxes would give): with one free flux per epoch, an epoch without light still adds the noise of
+its gradient, and nothing in the images says that it is empty. Such epochs widen the scatter but do not bias the
+position. Toy fits (point source, FWHM 4 px, S = 15, 350 epochs of which 40 lit) scatter by 0.27 px per axis, 0.25 px
+is quoted, and 0.16 px would be possible.
+
+Weights from the light curve (light_curve_days > 0). A light curve is smooth, so the neighbours in time tell which
+epochs are empty. Each flux gets a Gaussian prior around 0 whose width is the mean flux of the band's other epochs
+within light_curve_days, see light_curve_widths. This multiplies the epoch's part of the objective by w = width^2 /
+(width^2 + sigma^2), and r becomes sum(w^2 z^2) / sum(w (z^2 - 1)) with z the S/N of each flux. The toy fits then
+scatter by 0.18 px, as with the true light curve. An epoch's own flux must not decide its weight: a cut on it (|z| > 2
+at the input position) picks epochs whose noise agrees with the input, and leaves a third of an input error of 1.3 px
+in place. The prior is used to find the position only: the final fluxes are fitted without it.
+
 Safeguards
 ----------
 Prior. DES scene modelling uses a flat prior within 2 px (Brout et al. 2019, Sec. 3.3). Here it is a Gaussian of
@@ -27,6 +40,17 @@ a fraction of 1 to 2 / S^2 (simulated light curves of 30 epochs, S from 7 to 50)
 0.4 px makes them too low by about 0.4, 0.9 or 1.7 percent in 3.2 to 5 px seeing, whatever S is. The two are equal near
 S = 18, 12 and 9. Below min_total_snr = 15 the position is left alone. S^2 is the sum of (flux / error)^2 minus the
 number of epochs, since pure noise contributes 1 per epoch.
+
+By default S is tested at the input position, before any step. If that is off by d, S is too low by the factor
+exp(-d^2 / (4 s^2)), s = FWHM / 2.355: 14 percent for 1.3 px and 29 percent for 2 px at a FWHM of 4 px. A source that
+is lost in this way keeps the wrong position. With gate_after_fit the test is made at the fitted position, and a
+source that fails it still keeps the input. On injected fakes with input errors of 1 px per axis that raises the share
+of positions fitted at S = 15 to 20 from 55 to 97 percent (with max_offset_px = 3.5, see scan_position_smoke_fakes).
+
+Reach. 46 fakes of S > 15 end within 0.13 px of the same position (median 0.01) whether they start 0, 1 or 2.7 px away,
+so an offset beyond 2 px is as good as a smaller one. What a limit protects from is another source: on hosts brighter
+than about r = 19 the residuals of the galaxy can take the position along. The pixels used stay those of the input
+position: 12 stars fitted from 2.7 px off centre change by 0.1 mmag on average, and by 0.5 to 1 mmag each.
 
 Uncertainty. A point source on a compact galaxy nucleus looks like a change of the static scene. The fisher matrix
 accounts for it: what the grid can absorb is projected out, so the uncertainty grows as the epochs without
@@ -55,7 +79,11 @@ FINITE_DIFFERENCE_PX = 0.1  # half-width; wide enough to smooth over pixels cros
 
 @dataclass(frozen=True)
 class PositionSettings:
-    """Settings under photometry.campari.decam.position. Lengths are in pixels."""
+    """Settings under photometry.campari.decam.position. Lengths are in pixels.
+
+    gate_after_fit : test min_total_snr at the fitted position instead of at the input position
+    light_curve_days : weight epochs by the light seen in the same band within this many days; 0 is off
+    """
 
     prior_sigma_px: float = 1.0
     max_offset_px: float = 2.0
@@ -65,6 +93,8 @@ class PositionSettings:
     max_step_px: float = 0.5
     tolerance_px: float = 0.002
     max_iterations: int = 20
+    gate_after_fit: bool = False
+    light_curve_days: float = 0.0
 
     @classmethod
     def from_config(cls, options):
@@ -72,8 +102,10 @@ class PositionSettings:
         unknown = set(options) - {f.name for f in fields(cls)}
         if unknown:
             raise ValueError(f"Unknown photometry.campari.decam.position settings: {sorted(unknown)}")
-        return cls(**{name: float(value) if name not in ("min_epochs", "max_iterations") else int(value)
-                      for name, value in options.items()})
+        if not isinstance(options.get("gate_after_fit", False), bool):
+            raise ValueError("photometry.campari.decam.position.gate_after_fit must be true or false")
+        kinds = {"min_epochs": int, "max_iterations": int, "gate_after_fit": bool}
+        return cls(**{name: kinds.get(name, float)(value) for name, value in options.items()})
 
 
 @dataclass
@@ -128,7 +160,30 @@ def total_snr(solutions):
     return float(np.sqrt(max(np.sum(z ** 2) - count, 0.0)))
 
 
-def fit_position(problems, pixel_scale, settings=PositionSettings(), registration=None, refractions=None):
+def light_curve_widths(solution, mjd, days):
+    """Prior width of each epoch's flux, judged from the other epochs of the band within `days` of it.
+
+    It is the size of their inverse-variance weighted mean flux, with the noise of that mean removed in quadrature. The
+    epoch's own flux is left out: its noise would otherwise decide how much the epoch counts, and that noise depends on
+    the trial position, so epochs would be picked for agreeing with it. Infinite (no prior) without such neighbours.
+    """
+    known = np.isfinite(solution.flux_sigma)
+    weight = np.where(known, 1 / np.where(known, solution.flux_sigma, 1.0) ** 2, 0.0)
+    near = (np.abs(np.subtract.outer(mjd, mjd)) <= days) & ~np.eye(len(mjd), dtype=bool)
+    total = near @ weight
+    safe = np.where(total > 0, total, 1.0)
+    mean = near @ (weight * np.where(known, solution.flux, 0.0)) / safe
+    return np.where(total > 0, np.sqrt(np.maximum(mean ** 2 - 1 / safe, 0.0)), np.inf)
+
+
+def _weights(solution, widths):
+    """Share of each epoch's (S/N)^2 that a flux prior of this width leaves in the objective."""
+    known, free = np.isfinite(solution.flux_sigma), np.isinf(widths)
+    ratio = np.where(known & ~free, np.where(free, 0.0, widths) / np.where(known, solution.flux_sigma, 1.0), 0.0) ** 2
+    return np.where(known, np.where(free, 1.0, ratio / (ratio + 1)), 0.0)
+
+
+def fit_position(problems, pixel_scale, settings=PositionSettings(), registration=None, refractions=None, mjd=None):
     """Fit one offset common to several bands, and leave each band's fit at the position to be used.
 
     problems : list of campari.run_one_object.BlockFit made with movable=True, one per band
@@ -136,6 +191,7 @@ def fit_position(problems, pixel_scale, settings=PositionSettings(), registratio
     registration : per band, the registration error per axis in arcsec of each free-flux epoch, in the order of the
         band's fluxes; None to leave it out of the covariance
     refractions : campari.decam.dcr.Refraction of each problem, all with a prior, to fit their amplitudes too
+    mjd : per band, the times of the free-flux epochs, in the same order; only needed for light_curve_days
 
     Returns a PositionFit. Every problem has adopted its solution at the returned offset.
     """
@@ -152,10 +208,11 @@ def fit_position(problems, pixel_scale, settings=PositionSettings(), registratio
         q = tuple(float(v) for v in q)
         return (*q[:2], q[2 + k]) if refractions else q
 
-    def evaluate(q):
+    def evaluate(q, widths=None):
         nonlocal evaluations
         evaluations += 1
-        solutions = [p.evaluate(offset_of(k, q), step_size) for k, p in enumerate(problems)]
+        priors = [{}] * len(problems) if widths is None else [{"flux_widths": w} for w in widths]
+        solutions = [p.evaluate(offset_of(k, q), step_size, **priors[k]) for k, p in enumerate(problems)]
         chi2 = sum(s.chi2_total for s in solutions)
         return solutions, chi2, chi2 + sum(s.penalty for s in solutions) + (q - start) @ prior @ (q - start)
 
@@ -185,39 +242,58 @@ def fit_position(problems, pixel_scale, settings=PositionSettings(), registratio
                            cov_registration=extra, cov_full=full,
                            amplitudes=tuple(float(v) for v in amplitudes[2:]) if refractions else ())
 
+    def descend(q, state, widths, iteration):
+        """Gauss-Newton from q, whose evaluation is state, counting on from iteration."""
+        solutions, chi2, objective = state
+        for iteration in range(iteration + 1, settings.max_iterations + 1):
+            fisher, gradient = _sum_terms(solutions)
+            step = np.linalg.solve(fisher + prior, gradient - prior @ (q - start))
+            length = _length(step) / pixel_scale
+            if length < settings.tolerance_px:
+                return q, (solutions, chi2, objective), iteration, True
+            step *= min(1.0, settings.max_step_px / length)
+            # Rounding, and pixels crossing the PSF truncation radius, change the objective by far less than this.
+            allowance = 1e-3 + 1e-9 * abs(objective)
+            while True:
+                trial = evaluate(q + step, widths)
+                if trial[2] <= objective + allowance:
+                    break
+                step = step / 2
+                if _length(step) / pixel_scale < settings.tolerance_px:
+                    # No descent even for negligible steps: this is the minimum to within the tolerance.
+                    return q, (solutions, chi2, objective), iteration, True
+            q = q + step
+            solutions, chi2, objective = trial
+        return q, (solutions, chi2, objective), iteration, False
+
     if n_epochs < settings.min_epochs:
         return result("few_epochs")
-    if total_snr(solutions) < settings.min_total_snr:
+    if not settings.gate_after_fit and total_snr(solutions) < settings.min_total_snr:
         return result("low_snr")
 
-    q, chi2, converged = start, chi2_start, False
-    for iteration in range(1, settings.max_iterations + 1):
-        fisher, gradient = _sum_terms(solutions)
-        step = np.linalg.solve(fisher + prior, gradient - prior @ (q - start))
-        length = _length(step) / pixel_scale
-        if length < settings.tolerance_px:
-            converged = True
-            break
-        step *= min(1.0, settings.max_step_px / length)
-        # Rounding, and pixels crossing the PSF truncation radius, change the objective by far less than this.
-        allowance = 1e-3 + 1e-9 * abs(objective)
-        while True:
-            trial = evaluate(q + step)
-            if trial[2] <= objective + allowance:
+    if not settings.light_curve_days:
+        q, (solutions, chi2, _), iteration, converged = descend(start, (solutions, chi2_start, objective), None, 0)
+        snr = total_snr(solutions)
+        fisher = _sum_terms(solutions)[0] / (1 + n_epochs / max(snr ** 2, 1e-9)) ** 2
+    else:
+        if mjd is None:
+            raise ValueError("light_curve_days needs the times of the epochs")
+        q, iteration = start, 0
+        for _ in range(2):  # the second time with the light curve measured at the position of the first
+            widths = [light_curve_widths(s, np.asarray(t, float), settings.light_curve_days)
+                      for s, t in zip(solutions, mjd)]
+            q, state, iteration, converged = descend(q, evaluate(q, widths), widths, iteration)
+            solutions, chi2, _ = evaluate(q)  # the fluxes to be used have no prior
+            if not converged:
                 break
-            step = step / 2
-            if _length(step) / pixel_scale < settings.tolerance_px:
-                trial = None
-                break
-        if trial is None:  # no descent even for negligible steps: this is the minimum to within the tolerance
-            converged = True
-            break
-        q = q + step
-        solutions, chi2, objective = trial
-
-    snr = total_snr(solutions)
-    fisher = _sum_terms(solutions)[0] / (1 + n_epochs / max(snr ** 2, 1e-9)) ** 2
+        snr = total_snr(solutions)
+        weights = np.concatenate([_weights(s, w) for s, w in zip(solutions, widths)])
+        z2 = np.concatenate([(s.flux / s.flux_sigma) ** 2 for s in solutions])
+        measured, signal = np.sum(weights ** 2 * z2), np.sum(weights * (z2 - 1))
+        fisher = _sum_terms(state[0])[0] * (max(signal, 0.0) / max(measured, 1e-9)) ** 2
     cov = np.linalg.inv(fisher + prior)
+    if settings.gate_after_fit and snr < settings.min_total_snr:
+        return result("low_snr", q, cov, iteration, chi2)
     if not converged:
         return result("not_converged", q, cov, iteration, chi2)
     if np.hypot(*q[:2]) > settings.max_offset_px * pixel_scale:

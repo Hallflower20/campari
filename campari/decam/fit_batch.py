@@ -3,7 +3,8 @@
     python -m campari.decam.fit_batch --bundles <dir> --windows <table> [<table> ...] --out-dir <dir>
         [--fit-position none|band|joint] [--fake-truth <shards>/fakes] [--names-file f] [--bands griz]
         [--config yaml] [--workers N] [--overwrite] [--reject] [--error-model]
-        [--validate-position-error SIGMA_PX] [--dcr none|colour|fit] [--dcr-colours table] [--validate-dcr PX]
+        [--validate-position-error SIGMA_PX] [--validate-position-shift EAST NORTH]
+        [--dcr none|colour|fit] [--dcr-colours table] [--validate-dcr PX]
 
 Windows of real targets come from campari.decam.windows, those of injected fakes from the fake plan. A name may be in
 one table only.
@@ -27,7 +28,7 @@ then have a column USED, and markers have reject_status, the numbers rejected an
 
 --validate-position-error moves the input position of every target by a random amount, to test what a wrong position
 does to the fluxes. It is for validation on stars and fakes only. The error is recorded in every marker and in
-fit_config.json.
+fit_config.json. --validate-position-shift adds the same known offset to every target instead, or as well.
 
 With --dcr the source is displaced along the direction to the zenith, see campari.decam.dcr. The markers then have
 dcr_px, the amplitude in pixels per tan(z), dcr_px_err if it was fitted, dcr_mode, and dcr_gi, the g-i from the table
@@ -366,8 +367,9 @@ def _fit_group(stampset, name, bands, window, out_dir, job, read_seconds=0.0):
         ra, dec = given[0], given[1]
         validation = {"input_source": given[2], "input_east_arcsec": east * job["pixel_scale"],
                       "input_north_arcsec": north * job["pixel_scale"]}
-    if job["position_error_px"]:
+    if job["position_error_px"] or any(job["position_shift_px"]):
         east, north = validation_offset(name, job["position_error_px"], job["position_error_seed"])
+        east, north = east + job["position_shift_px"][0], north + job["position_shift_px"][1]
         ra, dec = ra + east * scale / np.cos(np.radians(dec)), dec + north * scale
         validation |= {"validation_error_east_px": east, "validation_error_north_px": north}
     for band in bands:
@@ -544,7 +546,7 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
               overwrite=False, min_epochs=10, min_anchor_epochs=5, min_star_epochs=1, write_summary=True,
               progress=None, fake_truth=None, fit_position="none", reject=None, error_model=None,
               validate_position_error_px=0.0, validate_position_seed=0, dcr="none", dcr_colours=None,
-              validate_dcr_px=0.0, positions=None):
+              validate_dcr_px=0.0, positions=None, validate_position_shift_px=(0.0, 0.0)):
     """Fit all bands of many targets. See the module docstring for the files written.
 
     Parameters
@@ -580,6 +582,8 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
         lists, e.g. positions measured by the difference-imaging pipeline where the catalogue's are poor. The
         position fit starts from them, and they are kept where it is not adopted. Markers record input_source and
         the offset from the bundle's position (input_east_arcsec, input_north_arcsec).
+    validate_position_shift_px : FOR VALIDATION ONLY. (east, north) offset in pixels added to the input position of
+        every target, on top of validate_position_error_px.
 
     Returns
     -------
@@ -606,6 +610,11 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
         raise ValueError("validate_position_error_px must be 0 or positive")
     validation = {"validate_position_error_px": float(validate_position_error_px),
                   "validate_position_seed": int(validate_position_seed)} if validate_position_error_px else {}
+    shift = tuple(float(v) for v in validate_position_shift_px)
+    if len(shift) != 2 or not np.all(np.isfinite(shift)):
+        raise ValueError("validate_position_shift_px must be two finite numbers")
+    if any(shift):  # not recorded when absent, so that directories of earlier code stay valid
+        validation |= {"validate_position_shift_px": list(shift)}
     if dcr not in DCR_MODES:
         raise ValueError(f"dcr must be one of {DCR_MODES}, not {dcr!r}")
     if dcr == "fit" and fit_position == "none":
@@ -627,6 +636,7 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
            "overwrite": overwrite, "min_epochs": min_epochs, "min_anchor_epochs": min_anchor_epochs,
            "min_star_epochs": min_star_epochs, "fit_position": fit_position,
            "position_error_px": float(validate_position_error_px), "position_error_seed": int(validate_position_seed),
+           "position_shift_px": shift,
            "pixel_scale": float(settings["pixel_scale"]), "positions": starts,
            "dcr": dcr, "dcr_colours": colours, "dcr_validation_px": float(validate_dcr_px),
            "position_bands": "".join(sorted(bands)) if fit_position == "joint" else "",
@@ -701,6 +711,8 @@ def main(argv=None):
     parser.add_argument("--validate-position-error", type=float, default=0.0, metavar="SIGMA_PX",
                         help="VALIDATION ONLY: add a random error of this size per axis to every input position")
     parser.add_argument("--validate-position-seed", type=int, default=0)
+    parser.add_argument("--validate-position-shift", type=float, nargs=2, default=(0.0, 0.0), metavar=("EAST", "NORTH"),
+                        help="VALIDATION ONLY: add this offset in pixels to every input position")
     parser.add_argument("--dcr", choices=DCR_MODES, default="none",
                         help="differential chromatic refraction of the source: off, fixed by its g-i, or fitted")
     parser.add_argument("--dcr-colours", metavar="TABLE", help="table with columns name and gi, csv or parquet")
@@ -728,6 +740,7 @@ def main(argv=None):
                         validate_position_error_px=args.validate_position_error,
                         validate_position_seed=args.validate_position_seed, dcr=args.dcr,
                         dcr_colours=args.dcr_colours, validate_dcr_px=args.validate_dcr, positions=args.positions,
+                        validate_position_shift_px=args.validate_position_shift,
                         progress=lambda line: print(line, flush=True))
     if len(results) == 0:
         print("nothing to fit")

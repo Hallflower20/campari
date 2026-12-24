@@ -331,12 +331,14 @@ def _settle(problems, epochs, opt, fit_position, rejecting, timer, refractions=N
     registration = [np.nan_to_num(e["astrms"].astype(float)[p.num_dark:]) * pixel_scale / np.sqrt(2)
                     for p, e in zip(problems, rows)]
 
+    times = [e["mjd"].astype(float)[p.num_dark:] for p, e in zip(problems, rows)]
+
     def locate():
         with timer("position"):
             if not fit_position:
                 return None
             free = refractions if refractions is not None and refractions[0].free else None
-            return positions.fit_position(problems, pixel_scale, settings, registration, free)
+            return positions.fit_position(problems, pixel_scale, settings, registration, free, times)
 
     if not rejecting.enabled:
         if not fit_position:  # only with refraction: a plain fit does not come here

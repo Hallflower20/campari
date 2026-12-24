@@ -1,0 +1,106 @@
+# Position scan, variant snr12: campari/decam/decam_config.yaml with other position settings.
+# Written by make_position_configs.py. Do not edit.
+# campari configuration for DECam stamp bundles (campari.decam.runner).
+#
+# STARTING POINTS, NOT TUNED: cutout_size, grid_options.spacing, subsize and cutoff are first guesses for DECam
+# seeing. Tune them on injected fakes, never on real supernovae.
+#
+# Grid spacing: whole-pixel spacings put every grid point at the same sub-pixel phase in an image, so the Lanczos-3
+# interpolation errors of the package's PSF renderer add coherently. In simulations with a compact host the flux
+# residuals are 0.33 sigma rms at 1.0 and 2.0 px, against 0.03 to 0.06 at 0.75 and 1.5 px. The final value is to be
+# confirmed on injected fakes in real images.
+
+photometry:
+  campari:
+    pixel_scale: 0.263   # arcsec/pixel
+    cutout_size: 33      # starting point, see above. Native pixels, odd
+    initial_flux_guess: 0
+    fetch_SED: false
+    use_roman: false
+    weighting: true
+    make_initial_guess: true
+    method: lsqr
+    solver: block        # "dense" builds the full design matrix: small problems only
+    # Both change supernova fluxes on fine grids. Set them on injected fakes in real images.
+    solver_options:
+      rcond: null        # relative eigenvalue cut of the scene solution. null is the solver's own, about 1e-12
+      smoothness: 0.0    # curvature penalty on the scene, 1 / (flux at zeropoint 31.4 per px^4)^2. 0 is none
+    pixel: false
+    subtract_background_method: fit
+    use_real_images: true
+    print_memory_usage: false
+    preplot_cutouts: false
+    postplot_cutouts: false
+    save_memory_file_name: "None"
+
+    psf:
+      galaxy_class: PSFExGridPSF
+      transient_class: PSFExGridPSF
+      galaxy_kwargs: []
+      transient_kwargs: []
+
+    grid_options:
+      type: regular
+      percentiles: []
+      spacing: 1.5       # see above. Native pixels
+      subsize: 33        # starting point, see above. Grid width in pixels: reaches 2.5 px past the cutoff radius
+      turn_grid_off: false
+      gaussian_var: -1   # Gaussian weighting off
+      cutoff: 13         # starting point, see above. Radius in pixels
+      error_floor: null
+
+    decam:
+      # Only for bundles that do not record how their zeropoints were measured. Otherwise the bundle's own stamp mode
+      # and DQ rule are used, and grid_options.cutoff must equal its fit radius.
+      # stamp_mode null means the package default (DEFAULT_PHOT_STAMP).
+      stamp_mode: null
+      ignored_dq_codes: [7]   # every other nonzero CP code makes a pixel bad
+      # Used only when the position is fitted (fit_batch --fit-position). See campari/decam/position.py for the reasons.
+      position:
+        prior_sigma_px: 1.0
+        min_epochs: 3
+        max_sigma_px: 0.3
+        # Further settings with their defaults. They stay comments, because every key here enters the config digest of a
+        # fit directory. The first tests min_total_snr at the fitted instead of the input position. The second weights
+        # epochs by the light that others within this many days show, while the position is fitted; 0 is off.
+        # gate_after_fit: false
+        # light_curve_days: 0.0
+        gate_after_fit: true
+        max_offset_px: 3.5
+        light_curve_days: 20.0
+        min_total_snr: 12.0
+      # Rejection of bad pixels and epochs from the fit's own residuals, see campari/decam/reject.py for the method.
+      reject:
+        enabled: false
+        model_error: 0.054        # PSF-model error, fraction of the local flux. Measured on calibration stars
+        position_error_px: 0.3    # assumed error of the input position, if it is not fitted
+        seed_sigma: 5.0
+        grow_sigma: 3.0
+        max_chi2: 1.5
+        max_bad_fraction: 0.3
+        max_core_loss: 0.2
+        max_epoch_fraction: 0.3
+        max_touched_fraction: 0.5
+      # Errors beyond the epoch's own sky and photon noise, see campari/decam/errors.py. Off until validated on the full
+      # set of fakes.
+      error_model:
+        enabled: false
+        # Registration error per axis in pixels: median over targets, and scatter between them (of its logarithm). Each
+        # target's own epochs without supernova then decide.
+        registration_px: {g: 0.053, r: 0.025, i: 0.025, z: 0.025}
+        registration_spread: 0.39
+        host_scale: 0.003        # error of an epoch's flux scale at the target, applied to the host light
+        host_scale_days: 15      # epochs this close share that error (correlation exp(-dt / days))
+        scene: true
+        # Epoch-to-epoch repeatability floor of stars, to add to the flux errors, e.g. {g: 6, r: 6, i: 6, z: 6}.
+        # null is off
+        flux_floor_mmag: null
+        provenance: >-
+          Epochs outside the fit windows of 246 fake object-bands (host 19 to 25 mag/arcsec^2) of the smoke_fakes run,
+          2026-12-23. Fake fluxes were not used. riz 0.0252 +- 0.0010 px from 231 object-bands, g from 15 only,
+          host_scale 0.0031 +- 0.0004.
+
+  campari_io:
+    # campari.plotting reads debug_dir on import. Nothing is written there unless a debug plot is asked for.
+    debug_dir: "."
+    output_dir: "."

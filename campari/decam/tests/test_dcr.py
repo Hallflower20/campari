@@ -161,12 +161,13 @@ def test_colour_fixes_the_amplitude():
     assert fit.position.amplitudes[0] / PIXEL_SCALE == pytest.approx(amplitude)
 
 
-def test_bands_share_the_position_but_not_the_amplitude():
+@pytest.mark.parametrize("extra", [{}, {CAMPARI + "decam.position.light_curve_days": 20}])
+def test_bands_share_the_position_but_not_the_amplitude(extra):
     truth = {"g": 0.25, "r": -0.1}
     sets = [refracted(a, seed=40 + k, band=b)[0] for k, (b, a) in enumerate(truth.items())]
     sets[1].epochs["expnum"] += 1000
     stampset = StampSet.concatenate(sets, attrs=sets[0].attrs)
-    fits_ = fit_bands(stampset, "gr", *WINDOW, overrides=SMALL, fit_position=True,
+    fits_ = fit_bands(stampset, "gr", *WINDOW, overrides=SMALL | extra, fit_position=True,
                       dcr=DCRSettings("fit", prior_sigma_px=WIDE))
     position = fits_["g"].position
     assert fits_["r"].position is position and position.cov_full.shape == (4, 4)

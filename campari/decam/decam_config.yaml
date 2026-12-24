@@ -60,6 +60,11 @@ photometry:
         min_total_snr: 15.0
         min_epochs: 3
         max_sigma_px: 0.3
+        # Further settings with their defaults. They stay comments, because every key here enters the config digest of a
+        # fit directory. The first tests min_total_snr at the fitted instead of the input position. The second weights
+        # epochs by the light that others within this many days show, while the position is fitted; 0 is off.
+        # gate_after_fit: false
+        # light_curve_days: 0.0
       # Rejection of bad pixels and epochs from the fit's own residuals, see campari/decam/reject.py for the method.
       reject:
         enabled: false
@@ -72,6 +77,12 @@ photometry:
         max_core_loss: 0.2
         max_epoch_fraction: 0.3
         max_touched_fraction: 0.5
+        # Further settings with their defaults, kept as comments for the same reason as above. Off (0, 0 and 1): errors
+        # of a single exposure's registration (pixels per axis) and PSF width (fraction), and rejection of anchor epochs
+        # that lose more than this part of the target's core
+        # registration_px: 0.0
+        # width_error: 0.0
+        # max_anchor_core_loss: 1.0
       # Errors beyond the epoch's own sky and photon noise, see campari/decam/errors.py. Off until validated on the full
       # set of fakes.
       error_model:
@@ -83,6 +94,16 @@ photometry:
         host_scale: 0.003        # error of an epoch's flux scale at the target, applied to the host light
         host_scale_days: 15      # epochs this close share that error (correlation exp(-dt / days))
         scene: true
+        # Further settings with their defaults, kept as comments (every key here enters the config digest of a fit
+        # directory); all off. Values measured in 2026-12 on the anchor epochs of the pilot's fakes, see
+        # decam_runs/pilot_s1_c3/checks/errors_anchor_common.py: scene_weights inverse_variance, scene_shared true,
+        # registration_drift_px {g: 0.011, r: 0.010, i: 0.011, z: 0.011}, and host_scale {g: 0.005, r: 0.003, i: 0.003,
+        # z: 0.003}. With them the pulls of whole light curves on bright hosts are 1.0 to 1.1.
+        # scene_weights: uniform         # or inverse_variance, as in the fit of the scene
+        # scene_shared: false            # count the errors that the epochs without supernova have in common
+        # registration_drift_px: null    # registration error that lasts for months, per band
+        # registration_drift_days: 200
+        # registration_airmass_px: null  # px per tan(zenith angle); with {g: 0.064} set registration_px of g to 0.031
         # Epoch-to-epoch repeatability floor of stars, to add to the flux errors, e.g. {g: 6, r: 6, i: 6, z: 6}.
         # null is off
         flux_floor_mmag: null

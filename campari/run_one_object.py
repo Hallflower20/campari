@@ -282,8 +282,12 @@ class BlockFit:
         self._last_columns[i] = (key, columns)
         return columns
 
-    def evaluate(self, offset, step):
+    def evaluate(self, offset, step, flux_widths=None):
         """Fit everything with the transient moved by offset = (east, north) arcsec from the input position.
+
+        flux_widths : one per detection image, the width of a Gaussian prior around 0 on its flux; inf for none. It
+            shrinks the fluxes, and so the weight of images with little flux in the shape terms. Such a solution serves
+            to find the offset, and must not be passed to `adopt`. Its chi2_total contains the prior.
 
         Returns a SceneSolution whose shape_terms() describe the dependence on the offset, in arcsec. step is the
         half-width of the finite differences, in arcsec. Does not change the state, see `adopt`.
@@ -294,7 +298,15 @@ class BlockFit:
         for i in range(self.num_dark, len(self.images)):
             transient, derivative = self._transient_columns(i, offset, step)
             A, L, names = self._design(i, self.cache[i][0], transient)
-            self._add_image(accumulator, i, A, L, names, shape_derivative=derivative)
+            width = np.inf if flux_widths is None else flux_widths[i - self.num_dark]
+            if np.isinf(width):
+                self._add_image(accumulator, i, A, L, names, shape_derivative=derivative)
+            else:  # the prior is one more datum: flux / width = 0 +- 1
+                rows, size = self.rows[i], max(float(width), 1e-6)
+                accumulator.add_image(np.vstack([A, np.zeros((1, A.shape[1]), A.dtype)]),
+                                      np.vstack([L[rows], np.eye(1, L.shape[1]) / size]),
+                                      np.append(self.data[i][rows], 0.0), np.append(self.weights[i][rows], 1.0), names,
+                                      shape_derivative=np.vstack([derivative[rows], np.zeros(derivative.shape[1])]))
         solution = accumulator.solve(rcond=self.rcond)
         solution.offset, solution.step, solution.rate = tuple(offset), step, None
         return solution
