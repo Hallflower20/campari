@@ -532,6 +532,7 @@ def error_at_flux(records, flux, group):
     """Total variance with the source term evaluated at a reference flux instead of the fitted one.
 
     The source photon variance grows with flux, so weights built from the fitted flux favour downward fluctuations.
+    Every other term of FLUXCALERR is kept as it is, those of the error model and of a fitted position included.
     group : labels sharing one source-variance-per-flux constant (object and band)
     """
     fitted = records["FLUXCAL"].to_numpy(float)
@@ -539,7 +540,8 @@ def error_at_flux(records, flux, group):
     with np.errstate(invalid="ignore", divide="ignore"):
         k = np.where(fitted > 0, src ** 2 / fitted, np.nan)
     k = pd.Series(k).groupby(np.asarray(group)).transform("median").fillna(0.0).to_numpy()
-    fixed = records["FLUXERR_FIT"].to_numpy(float) ** 2 + records["FLUXERR_HOST"].to_numpy(float) ** 2
+    # An undetermined flux has an infinite FLUXCALERR and a rejected epoch none; both stay so.
+    fixed = records["FLUXCALERR"].to_numpy(float) ** 2 - np.nan_to_num(src) ** 2
     return fixed + k * np.clip(np.asarray(flux, float), 0, None)
 
 
@@ -878,7 +880,7 @@ def outlier_definitions(records, epochs, floors, n_boot=100, seed=0):
     if not len(epochs):
         return pd.DataFrame()
     stars = records[(records["kind"] == "star") & usable(records)]
-    info = stars[["name", "band", "EXPNUM", "CCDNUM", "FLUXCAL", "FLUXERR_FIT", "FLUXERR_SRC", "FLUXERR_HOST"]]
+    info = stars[["name", "band", "EXPNUM", "CCDNUM", "FLUXCAL", "FLUXCALERR", "FLUXERR_SRC"]]
     table = epochs.merge(info, on=["name", "band", "EXPNUM", "CCDNUM"], how="left")
     median = table.groupby(["name", "band"])["FLUXCAL"].transform("median").to_numpy()
     group = table["name"].astype(str) + "|" + table["band"].astype(str)
@@ -1249,6 +1251,12 @@ def gate_fakes(records, covariances=None, n_boot=200, seed=0):
                     summary["n"], summary["n_objects"], "mmag"))
                 lines.append(gate_line("fakes", f"{band} RMS of per-light-curve pull, {tag}", summary["pull_rms"],
                                        summary["pull_rms_err"], np.nan, "info", summary["n"], summary["n_objects"]))
+                clipped = f"{band} RMS of per-light-curve pull without |pull| >= {CLIP:g}, {tag}"
+                lines.append(gate_line("fakes", clipped, summary["pull_rms_clipped"], np.nan, np.nan, "info",
+                                       summary["n"], summary["n_objects"]))
+                lines.append(gate_line("fakes", f"{band} robust width of per-light-curve pull, {tag}",
+                                       summary["pull_width"], np.nan, np.nan, "info", summary["n"],
+                                       summary["n_objects"]))
 
             if truth == "fluxcal":
                 faint = one[one["sb"] >= FAINT_HOST]
@@ -1291,6 +1299,8 @@ def _object_summary(objects, n_boot, seed):
     every = np.arange(len(objects))
     return {"bias_mmag": float(mean(every)), "bias_err_mmag": bootstrap(objects["name"], mean, n_boot, seed),
             "pull_rms": float(rms(every)), "pull_rms_err": bootstrap(objects["name"], rms, n_boot, seed),
+            "pull_rms_clipped": float(np.sqrt(np.mean(pull[np.abs(pull) < CLIP] ** 2))) if len(pull) else np.nan,
+            "pull_width": float(MADN * np.median(np.abs(pull))) if len(pull) else np.nan,
             "n_outlier_objects": int((~keep).sum()), "n": int(objects["n"].sum()),
             "n_objects": int(objects["name"].nunique()), "n_diagonal_only": int((~objects["full_covariance"]).sum())}
 

@@ -1,0 +1,6 @@
+# Error model with a slow registration drift: changes to photometry.campari.decam.error_model for apply_error_model.py.
+# From the anchor epochs of the pilot's fakes (checks/errors_anchor_common.py); no flux of a fake was used.
+scene_weights: inverse_variance
+scene_shared: true
+host_scale: {g: 0.005, r: 0.003, i: 0.003, z: 0.003}
+registration_drift_px: {g: 0.011, r: 0.010, i: 0.011, z: 0.011}

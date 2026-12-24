@@ -206,3 +206,90 @@ def test_gates_use_the_total_covariance():
     full, ok = object_covariance(part, {("a", "r"): saved | {"flux_cov_total": total}}, "a", "r", extra)
     assert ok
     np.testing.assert_allclose(full, [[9.0, 3.0], [3.0, 10.0]])
+
+
+def test_gate_diagonal_has_every_term():
+    """object_statistics puts the source noise at the true flux on the diagonal and leaves out none of the others."""
+    from campari.decam.gates import MMAG, object_statistics
+    n, true = 6, 100.0
+    parts = {"FLUXERR_FIT": 2.0, "FLUXERR_HOST": 1.0, "FLUXERR_POS": 0.5, "FLUXERR_REG": 3.0, "FLUXERR_SCENE": 4.0}
+    rest = sum(v ** 2 for v in parts.values())
+    part = pd.DataFrame({"name": "a", "band": "r", "EXPNUM": np.arange(n), "CCDNUM": 5, "FLUXCAL": 110.0, "t": true,
+                         "FLUXERR_SRC": np.sqrt(0.2 * 110.0), "FLUXCALERR": np.sqrt(rest + 0.2 * 110.0), **parts})
+    total = np.full((n, n), 16.0)  # the scene's error is common to all
+    saved = {"flux_cov": np.eye(n), "flux_cov_total": total + np.diag(np.full(n, 1.0)), "expnum": np.arange(n),
+             "ccdnum": np.full(n, 5)}
+    out = object_statistics(part, {("a", "r"): saved}, "t").iloc[0]
+    assert out["error"] == pytest.approx(MMAG / true * np.sqrt(16.0 + (rest - 16.0 + 0.2 * true) / n))
+    assert out["value"] == pytest.approx(0.1 * MMAG)
+
+
+def scene_of_anchors(rng, time, sky, independent, shared, trials):
+    """Inverse-variance mean of simulated point-source fluxes of the anchors, with weights that know the sky only."""
+    cov = np.diag(sky ** 2 + independent)
+    for size, days in shared:
+        cov += np.outer(size, size) * np.exp(-np.abs(time[:, None] - time) / days)
+    flux = rng.multivariate_normal(np.zeros(len(sky)), cov, trials)
+    weight = 1 / sky ** 2
+    return flux @ weight / weight.sum()
+
+
+def test_scene_excess_is_the_variance_of_the_weighted_mean():
+    rng = np.random.default_rng(3)
+    time, sky = np.sort(rng.uniform(0, 1500, 120)), rng.uniform(1, 8, 120)
+    independent, size = np.full(120, 4.0), rng.uniform(0.5, 1.0, 120)
+    for shared in ([], [(size, 15.0)], [(size, 15.0), (0.5 * size, 200.0)]):
+        ratio = errors.scene_excess(sky, independent, shared, time)
+        simulated = np.var(scene_of_anchors(rng, time, sky, independent, shared, 20000)) * np.sum(1 / sky ** 2) - 1
+        assert ratio == pytest.approx(simulated, rel=0.05)
+    # The plain mean of the excess counts the noisy epochs, where it is small, as much as the others.
+    assert np.mean(independent / sky ** 2) < 0.7 * errors.scene_excess(sky, independent, [], time)
+
+
+def test_new_settings_default_to_nothing():
+    stampset, _ = simulate(seed=20, **BRIGHT_HOST)
+    old = {MODEL + "host_scale": 0.004}
+    new = {MODEL + "scene_weights": "uniform", MODEL + "scene_shared": False, MODEL + "registration_airmass_px": None,
+           MODEL + "registration_drift_px": None, MODEL + "host_scale": {"r": 0.004}}
+    a, b = fit(stampset, ON | old), fit(stampset, ON | new)
+    pd.testing.assert_frame_equal(a.table, b.table, check_exact=True)
+    np.testing.assert_array_equal(a.flux_cov_total, b.flux_cov_total)
+
+
+def test_drift_and_airmass_terms():
+    stampset, _ = simulate(seed=20, **BRIGHT_HOST)
+    options = ON | {MODEL + "scene_weights": "inverse_variance", MODEL + "scene_shared": True,
+                    MODEL + "registration_drift_px": {"r": 0.01}, MODEL + "registration_drift_days": 200.0,
+                    MODEL + "registration_airmass_px": {"r": 0.05}}
+    result = fit(stampset, options)
+    free = result.table[result.table["IN_WINDOW"]]
+    np.testing.assert_allclose(free["FLUXERR_DRIFT"], 0.01 * free["HOST_GRAD"])
+    tan2 = free["AIRMASS"] ** 2 - 1
+    np.testing.assert_allclose(free["FLUXERR_REG"], np.sqrt(free["REG_PX"] ** 2 + 0.05 ** 2 * tan2) * free["HOST_GRAD"])
+    np.testing.assert_allclose(np.diag(result.flux_cov_total), free["FLUXCALERR"] ** 2)
+    assert np.linalg.eigvalsh(result.flux_cov_total)[0] > 0
+    # The drift is common to the light curve: the error of the mean flux is at least about its size.
+    weight = np.linalg.solve(result.flux_cov_total, np.ones(len(free)))
+    assert weight.sum() ** -0.5 > 0.8 * free["FLUXERR_DRIFT"].min()
+    # Nothing drifts or jitters here, so the anchors scatter less than the model allows.
+    assert 0 < result.table["ANCHOR_CHI2"].iloc[0] < 1.5 and result.table["ANCHOR_CHI2"].nunique() == 1
+
+
+def test_anchor_consistency_finds_a_variable_source():
+    rng = np.random.default_rng(4)
+    night = np.repeat(np.arange(40) * 20, 3)
+    noise = np.full(120, 4.0)
+    quiet = rng.normal(0, 2.0, 120)
+    shared = [(np.full(120, 0.5), 200.0)]
+    assert 0.5 < errors.anchor_consistency(quiet, noise, shared, night.astype(float), night) < 1.7
+    variable = quiet + 20 * np.sin(night / 300)
+    assert errors.anchor_consistency(variable, noise, shared, night.astype(float), night) > 5
+    assert np.isnan(errors.anchor_consistency(quiet[:9], noise[:9], [], night[:9].astype(float), night[:9]))
+
+
+def test_new_settings_are_checked():
+    for bad, match in (({"scene_weights": "median"}, "scene_weights"), ({"scene_shared": True}, "scene_shared"),
+                       ({"registration_drift_px": {"r": -1}}, "positive"), ({"host_scale": {"r": -1}}, "positive"),
+                       ({"registration_drift_days": 0}, "positive")):
+        with pytest.raises(ValueError, match=match):
+            ErrorModel.from_config(bad)

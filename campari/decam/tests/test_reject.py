@@ -297,3 +297,68 @@ def test_input_positions_from_a_table(tmp_path):
         fb.read_positions(pd.concat([table, table]))
     with pytest.raises(ValueError, match="lacks"):
         fb.read_positions(table.drop(columns="dec"))
+
+
+BRIGHT = triangle_lightcurve(60000.0, 100.0, 130.0, 200.0)
+
+
+def widened(factor, epoch=25, **kwargs):
+    """A bright transient whose PSF in one lit epoch is wider than the model by a factor."""
+    from scipy import ndimage
+    # Without masked pixels, whose corrupted values the filter would spread.
+    stampset, truth = simulate(seed=5, light=BRIGHT, n_masked=0, **kwargs)
+    s = 1.8  # px, about the simulation's PSF
+    stampset.image[epoch] = ndimage.gaussian_filter(stampset.image[epoch], s * np.sqrt(factor ** 2 - 1))
+    return stampset, truth
+
+
+def test_width_and_registration_terms_only_add_variance():
+    """The new terms make |z| smaller, by what a finite difference of the model says, and are absent by default."""
+    stampset, _ = simulate(seed=5, light=BRIGHT)
+    seen = {}
+
+    def record(name, options):
+        kept = []
+        judge = reject.Rejector._judge
+
+        def spy(self, solution, zs, transients, quiet):
+            kept.append([z.copy() for z in zs])
+            return judge(self, solution, zs, transients, quiet)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(reject.Rejector, "_judge", spy)
+            fit(stampset, ON | options)
+        seen[name] = kept[0]
+
+    record("default", {})
+    record("zero", {REJECT + "registration_px": 0.0, REJECT + "width_error": 0.0, REJECT + "max_anchor_core_loss": 1.0})
+    record("width", {REJECT + "width_error": 0.05})
+    record("registration", {REJECT + "registration_px": 0.1})
+    lit = 20 + 5
+    for a, b in zip(seen["default"], seen["zero"]):
+        np.testing.assert_array_equal(a, b)
+    for name in ("width", "registration"):
+        assert all(np.all(np.abs(b) <= np.abs(a) + 1e-12) for a, b in zip(seen["default"], seen[name]))
+        assert np.any(np.abs(seen[name][lit]) < 0.8 * np.abs(seen["default"][lit]))
+
+
+def test_a_width_error_does_not_cost_a_bright_epoch():
+    """g(0) = 0.2 leaves little room for a width error at the centre, but the free flux takes up most of it: a PSF 20
+    per cent too wide, ten times what stars show, costs nothing, with or without the width term."""
+    stampset, _ = widened(1.2)
+    for options in ({}, {REJECT + "width_error": 0.005}):
+        row = fit(stampset, ON | options).table.set_index("EXPNUM").loc[100025]
+        assert row["USED"] and row["REJECT"] == 0 and row["FLUXCAL"] > 30000
+
+
+def test_core_check_of_anchor_epochs():
+    """An artefact on the target in an anchor epoch costs its pixels, or with the rule the epoch."""
+    stampset, truth = simulate(seed=6)
+    stampset.image[5, MIDDLE - 1:MIDDLE + 2, MIDDLE - 1:MIDDLE + 2] += 5000
+    default = fit(stampset, ON)
+    strict = fit(stampset, ON | {REJECT + "max_anchor_core_loss": 0.2})
+    epochs = [r.table[r.table["EXPNUM"] == 100005].iloc[0] for r in (default, strict)]
+    assert epochs[0]["USED"] and epochs[0]["N_BAD"] > 5
+    assert not epochs[1]["USED"] and epochs[1]["REJECT"] & reject.REJECT_CORE
+    assert strict.table["USED"].sum() == len(strict.table) - 1
+    assert np.sqrt(np.mean(pulls(strict, truth) ** 2)) < 1.6

@@ -20,6 +20,15 @@ d |dM/dq|     error d of the position, if the position is not fitted: the change
               epochs without the transient, so this term is there for them too. Without it, a bright supernova at a
               position 0.3 px off costs all other epochs their central pixels.
 
+Three more terms and one more rule are off by default (settings registration_px, width_error, max_anchor_core_loss):
+
+(e |grad(T + H)|)^2         error e per axis of the registration of a single exposure. It is there whether or not the
+                            position is fitted, and unlike d it does not move the static scene.
+(f s^2 lap(T + H))^2        error of the PSF's width as a fraction f, s being its Gaussian sigma. k g(r) T allows only
+                            0.2 k at the centre, where a width error has its largest effect, 2 f T.
+anchor epochs with bad pixels in the core of the target can be rejected as epochs with the transient are; without
+the rule they lose only the pixels.
+
 Method, for one band
 --------------------
 1. Robust fit. All weights are multiplied by 1 / (1 + z^2 / 9), z^2 = residual^2 / V, and the fit is repeated until they
@@ -77,6 +86,9 @@ class RejectSettings:
     max_core_loss: float = 0.2
     max_epoch_fraction: float = 0.3
     max_touched_fraction: float = 0.5
+    registration_px: float = 0.0
+    width_error: float = 0.0
+    max_anchor_core_loss: float = 1.0
 
     @classmethod
     def from_config(cls, options):
@@ -144,10 +156,35 @@ class Rejector:
             noise = 1 / np.where(used, weight, 1.0) + self.photon_scale[i] * (np.maximum(transient, 0) + host)
             model = (k * shape * transient) ** 2 + (k * host) ** 2 + (self.position_error * slope) ** 2
             residual = np.where(used, self.problem.data[i], 0.0) - transient - static - sky
+            if self.settings.registration_px or self.settings.width_error:
+                model = model + self._single_exposure_error(i, transient + static)
             zs.append(np.where(used, residual / np.sqrt(noise + model), 0.0))
             transients.append(transient)
             quiet.append(model < noise)
         return zs, transients, quiet
+
+    def _single_exposure_error(self, i, light):
+        """Variance of each pixel from errors of one exposure's registration and PSF width."""
+        # Beyond the pixels with weight and their neighbours the static model is not kept (0). The differences below
+        # reach one pixel, so they are right wherever there is weight.
+        light = light.reshape(self.problem.images[i].image_shape)
+        slope_y, slope_x = np.gradient(light)
+        variance = self.settings.registration_px ** 2 * (slope_x ** 2 + slope_y ** 2)
+        if self.settings.width_error:
+            curvature = np.zeros_like(light)
+            curvature[1:-1, 1:-1] = (light[2:, 1:-1] + light[:-2, 1:-1] + light[1:-1, 2:] + light[1:-1, :-2]
+                                     - 4 * light[1:-1, 1:-1])
+            variance = variance + (self.settings.width_error * (self.fwhm[i] / 2.3548) ** 2 * curvature) ** 2
+        return variance.ravel()
+
+    def _core(self, i, transient, offset):
+        """Weight of each pixel in the flux of a point source at the target: PSF^2, for an anchor a Gaussian's."""
+        if i >= self.problem.num_dark:
+            return transient ** 2
+        image = self.problem.images[i]
+        x, y = image.get_wcs().world_to_pixel(*self.problem.moved_position(offset))
+        rows, columns = np.indices(image.image_shape)
+        return np.exp(-((columns - x) ** 2 + (rows - y) ** 2) / (self.fwhm[i] / 2.3548) ** 2).ravel()
 
     def _error_shape(self, i, image, offset):
         """g(r) of image i. Kept, because it only changes with the offset."""
@@ -182,10 +219,11 @@ class Rejector:
                 flag |= REJECT_MANY
             elif good.sum() >= MIN_QUIET_PIXELS and np.mean(z[good] ** 2) > self.settings.max_chi2:
                 flag |= REJECT_CHI2
-            power = transients[i] ** 2
-            if i >= self.problem.num_dark and power[used].sum() > 0 \
-                    and power[bad].sum() > self.settings.max_core_loss * power[used].sum():
-                flag |= REJECT_CORE
+            limit = self.settings.max_core_loss if i >= self.problem.num_dark else self.settings.max_anchor_core_loss
+            if bad.any() and limit < 1:
+                power = self._core(i, transients[i], solution.offset)
+                if power[used].sum() > 0 and power[bad].sum() > limit * power[used].sum():
+                    flag |= REJECT_CORE
             if flag & REJECT_EPOCH:
                 self._remember(solution, i)
             changed |= flag != self.flags[i] or not np.array_equal(bad, self.masks[i])
