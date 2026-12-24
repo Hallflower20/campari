@@ -17,8 +17,11 @@ source /global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/des5yr
 if [ "${DES5YR_FIT_SN:-0}" != 1 ]; then FIT_NAME_REGEX=${FIT_NAME_REGEX:-'^(FAKE_|BLANK_|STAR_)'}; fi
 if [ $DEPTH = deep ]; then FIT_WORKERS=${FIT_WORKERS:-8}; else FIT_WORKERS=${FIT_WORKERS:-14}; fi
 FIT_PROCS=${FIT_PROCS:-8}
-# The pilot's settings.
-FIT_EXTRA_ARGS=${FIT_EXTRA_ARGS:-"--reject --fit-position joint --error-model"}
+# The pilot's settings (tag smp-pilot-freeze-2): rejection, joint position fit, error model, and starting positions of
+# the supernova candidates from the field's positions_sn.csv (decam_runs/pilot_s1_c3/build_positions.py --targets
+# <field>/targets_all.csv --out <field>/positions_sn.csv): the DES catalogue coordinates are about 1.3 px off.
+[ -s "$LISTS/positions_sn.csv" ] || { echo "no $LISTS/positions_sn.csv: build it first" >&2; exit 2; }
+FIT_EXTRA_ARGS=${FIT_EXTRA_ARGS:-"--reject --fit-position joint --error-model --positions $LISTS/positions_sn.csv"}
 # Under run_interactive_nodes.sh, NODE_INDEX and SLICE=i/n give this node's share; under sbatch an array does.
 FIT_TASK=${NODE_INDEX:-${SLURM_ARRAY_TASK_ID:-0}}
 FIT_TASKS=${SLICE:+${SLICE#*/}}; FIT_TASKS=${FIT_TASKS:-${SLURM_ARRAY_TASK_COUNT:-1}}

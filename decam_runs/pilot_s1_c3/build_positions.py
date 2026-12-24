@@ -1,6 +1,9 @@
-"""Input positions of the pilot's supernova candidates for fit_batch --positions.
+"""Input positions of supernova candidates for fit_batch --positions.
 
-    python build_positions.py [v2/positions_sn.csv]
+    python build_positions.py [--targets <targets_all.csv>] [--out <positions_sn.csv>]
+
+Defaults are the pilot's v2 lists. For another field: --targets decam_runs/des5yr/X3/targets_all.csv --out
+decam_runs/des5yr/X3/positions_sn.csv.
 
 The DES candidate coordinates (the positions the stamps were cut around) are offset from the Gaia frame by about
 0.33 arcsec, 1.3 DECam pixels, with a scatter of 0.12 to 0.18 arcsec per axis: the positions of the SFFT pipeline's
@@ -13,9 +16,14 @@ This table gives every candidate a better starting position, from positions only
                            own before stacked), if those rows agree to MAX_SPREAD and lie within MAX_SHIFT of the
                            catalogue position;
   catalogue_shifted        otherwise the catalogue position moved by the field's median (SFFT own - catalogue) offset.
+
+The SFFT table names the DES field of a row in FIELD_des; its FIELD column holds a pointing name for the seasons 2013
+and 2014. The pilot's committed v2/positions_sn.csv (tag smp-pilot-freeze-2) was built with a cut on FIELD, so its
+objects of those two seasons got catalogue_shifted positions although the SFFT pipeline has positions for them. This
+script now cuts on FIELD_des; the pilot's table is left as it was fitted and is to be rebuilt at the next freeze.
 """
 
-import sys
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -26,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 TARGETS = HERE / "v2" / "targets_all.csv"
 SFFT = Path("/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/validation/des-5yr-harmonized-20261219/"
             "des10_5yr_2013_2017_matched_epochs.parquet")
-COLUMNS = ["DES_SNID", "FIELD", "RA", "DEC", "pos_kind"]  # identifiers and positions only
+COLUMNS = ["DES_SNID", "FIELD_des", "RA", "DEC", "pos_kind"]  # identifiers and positions only
 MAX_SPREAD = 0.05   # arcsec, largest disagreement between an object's SFFT rows of one kind
 MAX_SHIFT = 0.9     # arcsec from the catalogue position (fit_batch refuses more than 4 px = 1.05 arcsec)
 
@@ -36,12 +44,12 @@ def offsets(ra, dec, ra0, dec0):
     return (ra - ra0) * np.cos(np.radians(dec0)) * 3600.0, (dec - dec0) * 3600.0
 
 
-def main(out):
-    targets = pd.read_csv(TARGETS, dtype={"name": str})
+def main(targets_path, out):
+    targets = pd.read_csv(targets_path, dtype={"name": str})
     targets = targets[targets["kind"] == "sn"].set_index("name")
     rows = pq.read_table(SFFT, columns=COLUMNS).to_pandas()
     rows["name"] = rows["DES_SNID"].astype(str).str.strip()
-    rows = rows[rows["name"].isin(targets.index) & rows["FIELD"].isin(sorted(set(targets["field"])))]
+    rows = rows[rows["name"].isin(targets.index) & rows["FIELD_des"].isin(sorted(set(targets["field"])))]
 
     chosen = {}
     for name, group in rows.groupby("name"):
@@ -87,4 +95,9 @@ def main(out):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "v2" / "positions_sn.csv")
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--targets", type=Path, default=TARGETS, help="target list with columns name, ra, dec, kind, field")
+    parser.add_argument("--out", type=Path, required=True,
+                        help="table to write; the pilot's own is v2/positions_sn.csv (do not overwrite a frozen table)")
+    args = parser.parse_args()
+    main(args.targets, args.out)

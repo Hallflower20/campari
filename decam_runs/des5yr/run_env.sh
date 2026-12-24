@@ -6,7 +6,7 @@
 #
 # The staging recipe is the default one and stage_env.sh's EXPECTED_RECIPE (SMPSTAGE1_d48cada92778) is kept: the
 # driver refuses to start under any other id.
-CAMPARI_SNAPSHOT_NAME=${DES5YR_SNAPSHOT:-campari-4c998c44}
+CAMPARI_SNAPSHOT_NAME=${DES5YR_SNAPSHOT:-campari-46a4fdad}
 DES5YR=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/des5yr
 PILOT_SCRIPTS=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/pilot_s1_c3
 case "${DES5YR_FIELD:-}" in
