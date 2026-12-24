@@ -447,3 +447,162 @@ def test_cli_exclusion_in_dry_run_and_record(tmp_path):
     without_table = arguments[: arguments.index("--windows")]
     with pytest.raises(SystemExit):
         scoring.main(without_table + ["--dry-run"])
+
+
+# Options: total covariance, source noise at the night's flux, extra statistics --------------------------------
+
+
+def poisson_nights(n_nights=4000, flux=100.0, per_flux=(4.0, 4.0, 6.0, 9.0), fixed=0.0, seed=7):
+    """Exposures whose noise is the source's own Poisson noise (variance per unit flux ``per_flux``)."""
+    rng = np.random.default_rng(seed)
+    per_flux = np.asarray(per_flux)
+    shape = (n_nights, len(per_flux))
+    fitted = rng.poisson(flux / per_flux, shape) * per_flux + rng.normal(0, fixed, shape)
+    source = np.sqrt(per_flux * np.clip(fitted, 0, None))
+    return pd.DataFrame({
+        "SNID": "s", "band": "g", "NIGHT": np.repeat(np.arange(n_nights), len(per_flux)), "CCDNUM": 5,
+        "FLUXCAL": fitted.ravel(), "FLUXCALERR": np.hypot(source.ravel(), max(fixed, 1e-3)),
+        "FLUXERR_SRC": source.ravel(), "SRC_PER_FLUX": np.tile(per_flux, n_nights),
+    })  # fmt: skip
+
+
+@pytest.mark.parametrize("fixed", [0.0, 5.0])
+def test_common_flux_removes_the_bias_of_poisson_weights(fixed):
+    table = poisson_nights(fixed=fixed)
+    old = scoring.combine_nightly(table)["FLUXCAL"]
+    new = scoring.combine_nightly(table, common_flux=True)["FLUXCAL"]
+    standard_error = new.std() / np.sqrt(len(new))
+    assert old.mean() - 100.0 < -5 * standard_error  # low fluctuations get more weight: biased faint
+    assert abs(new.mean() - 100.0) < 3 * standard_error
+    assert new.mean() - old.mean() > 1.0
+
+
+def test_common_flux_needs_the_source_columns_and_leaves_single_epochs():
+    table = poisson_nights(n_nights=1)
+    bare = table.drop(columns=["FLUXERR_SRC", "SRC_PER_FLUX"])
+    with pytest.raises(ValueError, match="source_terms"):
+        scoring.combine_epochs(bare, common_flux=True)
+    assert scoring.combine_epochs(bare.iloc[:1], common_flux=True) == scoring.combine_epochs(bare.iloc[:1])
+    dark = table.assign(FLUXCAL=-1.0, FLUXCALERR=table["FLUXERR_SRC"])  # only source noise, no flux: first pass stands
+    assert scoring.combine_epochs(dark, common_flux=True) == scoring.combine_epochs(dark)
+
+
+def add_model_columns(directory, name, band, source, total_correlation):
+    """Give a ``write_fit`` fit the source column and ``flux_cov_total`` of a fit with the error model."""
+    table = pd.read_parquet(directory / f"{name}_{band}.parquet")
+    table.assign(FLUXERR_SRC=source).to_parquet(directory / f"{name}_{band}.parquet", index=False)
+    with np.load(directory / f"{name}_{band}_cov.npz") as f:
+        saved = {key: f[key] for key in f.files}
+    error = table["FLUXCALERR"].to_numpy(float)[table["IN_WINDOW"].to_numpy(bool)]
+    total = total_correlation * np.outer(error, error)
+    np.fill_diagonal(total, error**2)
+    np.savez(directory / f"{name}_{band}_cov.npz", **saved, flux_cov_total=total)
+
+
+def test_collect_fits_total_covariance_and_source_terms(tmp_path):
+    epochs = night_of_epochs() + [{"mjd": 59004.2, "expnum": 3, "flux": -2.0, "err": 1.0}]
+    write_fit(tmp_path / "f", "11", "g", epochs, correlation=0.1)
+    write_fit(tmp_path / "f", "11", "r", night_of_epochs(), correlation=0.1)  # a fit without the error model
+    add_model_columns(tmp_path / "f", "11", "g", source=[0.5, 1.0, 0.0], total_correlation=0.4)
+    plain = scoring.collect_fits(tmp_path / "f", bands="g", include_flagged=True)
+    assert "FLUXERR_SRC" not in plain.table and plain.covariances["11", "g"][0][0, 1] == pytest.approx(0.2)
+
+    total = scoring.collect_fits(tmp_path / "f", include_flagged=True, total_covariance=True)
+    assert total.covariances["11", "g"][0][0, 1] == pytest.approx(0.8)
+    assert total.covariances["11", "r"][0][0, 1] == pytest.approx(0.2)  # falls back to flux_cov
+
+    source = scoring.collect_fits(tmp_path / "f", bands="g", include_flagged=True, source_terms=True)
+    ratio = [0.5**2 / 10.0, 1.0**2 / 20.0]
+    np.testing.assert_allclose(source.table["SRC_PER_FLUX"], ratio + [np.median(ratio)])
+
+    night = source.table.iloc[:2]
+    flux, err, weighting = scoring.combine_epochs(night, total.covariances, common_flux=True)
+    first = scoring.combine_epochs(night, total.covariances)[0]
+    variance = night["FLUXCALERR"].to_numpy() ** 2 - night["FLUXERR_SRC"].to_numpy() ** 2
+    variance = variance + night["SRC_PER_FLUX"].to_numpy() * first
+    matrix = np.diag(variance)
+    matrix[0, 1] = matrix[1, 0] = 0.8
+    solved = np.linalg.solve(matrix, np.ones(2))
+    assert weighting == "covariance"
+    assert flux == pytest.approx(solved @ [10.0, 20.0] / solved.sum())
+    assert err == pytest.approx(np.sqrt(1 / solved.sum()))
+
+    keys = scoring.collect_fits(tmp_path / "f", keys_only=True, include_flagged=True, source_terms=True)
+    assert "FLUXERR_SRC" not in keys.epochs
+
+
+def test_flux_scale_weights_cap_and_half_count():
+    snid = np.array(["a", "a", "b", "c", "d"])
+    f_loo = np.array([1000.0, 1000.0, 10.0, 10.0, 10.0])
+    e_pred = np.ones(5)
+    weight = scoring.flux_scale_weights(snid, f_loo, e_pred, sn_cap=3.0)
+    total = pd.Series(weight * f_loo**2).groupby(snid).sum()
+    assert total["a"] == pytest.approx(300.0) and total["b"] == pytest.approx(100.0)
+    np.testing.assert_allclose(scoring.flux_scale_weights(snid, f_loo, 2 * e_pred), 0.25)
+    assert scoring.supernovae_with_half_the_weight(snid, f_loo**2) == 1
+    assert scoring.supernovae_with_half_the_weight(snid, weight * f_loo**2) == 1
+    assert scoring.supernovae_with_half_the_weight(snid, np.where(snid == "a", 50.0, 100.0)) == 2
+
+
+def noisy_bench(n_sn=300, n_epoch=20, error=20.0, seed=11):
+    """A method equal to the truth plus its own noise; the DES flux and the prediction carry their own."""
+    rng = np.random.default_rng(seed)
+    n = n_sn * n_epoch
+    truth = 10 ** rng.uniform(np.log10(150), np.log10(600), n)
+    return pd.DataFrame({
+        "SNID": np.repeat([str(k) for k in range(n_sn)], n_epoch), "band": "g", "FIELD": "S1",
+        "F_REF": truth + rng.normal(0, error, n), "E_REF": error,
+        "F_LOO": truth + rng.normal(0, error / np.sqrt(2), n), "E_REF_PRED": error, "PRED_SNR": truth / error,
+        "M": truth + rng.normal(0, error, n), "EM": error,
+    })  # fmt: skip
+
+
+def test_slope_against_the_prediction_has_no_noise_slope():
+    bench = noisy_bench()
+    keywords = {"thresholds": (10,), "bands": ("g",), "n_boot": 50}
+    old = scoring.score_methods(bench, {"m": ("M", "EM")}, **keywords)[0]
+    new = scoring.score_methods(bench, {"m": ("M", "EM")}, extra_stats=True, **keywords)[0]
+    pd.testing.assert_frame_equal(old, new[old.columns])  # the other columns do not change
+    row = new.iloc[0]
+    assert row["slope"] < -5 * row["slope_err"]  # no trend in the data: F_REF is in both x and dm
+    assert abs(row["slope_loo"]) < 3 * row["slope_loo_err"]
+    for name in ("iv", "iv_w", "iv_cap"):
+        assert abs(row[f"{name}_mmag"]) < 4 * row[f"{name}_err"]
+        assert row[f"{name}_half_sne"] >= 1
+
+
+def test_capped_flux_scale_resists_one_bad_bright_supernova():
+    bench = noisy_bench(n_sn=100)
+    bad = bench["SNID"] == "0"
+    bench.loc[bad, ["F_REF", "F_LOO", "M"]] *= 30
+    bench.loc[bad, "M"] *= 0.7
+    bench["PRED_SNR"] = bench["F_LOO"] / bench["E_REF_PRED"]
+    row = scoring.score_methods(bench, {"m": ("M", "EM")}, thresholds=(10,), bands=("g",), n_boot=50,
+                                extra_stats=True)[0].iloc[0]  # fmt: skip
+    assert row["iv_half_sne"] == 1 and row["iv_w_half_sne"] == 1 and row["iv_cap_half_sne"] > 10
+    assert row["iv_mmag"] > 100 and row["iv_w_mmag"] > 100 and abs(row["iv_cap_mmag"]) < 30
+
+
+def test_cli_options(tmp_path):
+    arguments = write_des(tmp_path) + ["--i-confirm-settings-are-frozen", "v1", "--n-boot", "5"]
+    fits = tmp_path / "fits"
+    add_model_columns(fits, "11", "g", source=[0.5, 0.5, 0.5], total_correlation=0.5)
+    add_model_columns(fits, "11", "r", source=[0.5], total_correlation=0.0)
+    assert scoring.main(arguments + ["--out", str(tmp_path / "old")]) == 0
+    assert scoring.main(arguments + ["--total-covariance", "--common-source-flux", "--extra-stats", "--out",
+                                     str(tmp_path / "new")]) == 0  # fmt: skip
+    record = json.loads((tmp_path / "new" / "run.json").read_text())
+    assert record["total_covariance"] and record["common_source_flux"]
+    old, new = pd.read_csv(tmp_path / "old" / "scores.csv"), pd.read_csv(tmp_path / "new" / "scores.csv")
+    assert "slope_loo" not in old and {"slope_loo", "iv_w_mmag", "iv_cap_mmag", "iv_err"} <= set(new.columns)
+    np.testing.assert_allclose(old["median_mmag"], new["median_mmag"])
+
+
+def test_capped_flux_scale_resists_a_grossly_wrong_faint_supernova():
+    """A cap on weights does not help against a flux that is wrong by most of its value; the clip does."""
+    bench = noisy_bench(n_sn=100)
+    bench.loc[bench["SNID"] == "0", ["F_REF", "F_LOO"]] = 3000.0
+    bench.loc[bench["SNID"] == "0", "M"] = 300.0  # a tenth of the flux
+    row = scoring.score_methods(bench, {"m": ("M", "EM")}, thresholds=(5,), bands=("g",), n_boot=50,
+                                extra_stats=True)[0].iloc[0]  # fmt: skip
+    assert row["iv_w_mmag"] > 100 and abs(row["iv_cap_mmag"]) < 30

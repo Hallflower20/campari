@@ -15,6 +15,31 @@ The recipe is the one behind the published ``decam_cosmology`` (SFFT) versus DES
 * same-night colour: per (SN, band, night) inverse-variance mean of ``dm``, then ``dm(a) - dm(b)`` on
   (SN, night), with the ordinary median.
 
+Other columns of the scores table:
+
+* ``pull_width``: NMAD of ``(F_method - F_ref) / hypot(E_method, E_REF)``.  It is not the pull width of the
+  method's errors: the two measurements use the same pixels, so most of their noise is shared and cancels in the
+  difference while the denominator adds it twice.  A value near 0.5 is expected, not a sign of too large errors.
+* ``iv_mmag``: flux scale ``sum(F_LOO F_method) / sum(F_LOO F_ref)`` in mmag, every epoch with weight 1.  An epoch
+  therefore counts as flux squared and a few bright supernovae can set the value.  The published tables hold no such
+  number; it was added here.
+
+With ``extra_stats=True`` (``--extra-stats``) ``score_methods`` adds, each error from the supernova bootstrap:
+
+* ``slope_loo``, ``slope_loo_err``: the magnitude slope against ``27.5 - 2.5 log10(F_LOO)``.  ``slope`` regresses
+  ``dm`` on a magnitude of ``F_ref``, which also appears in ``dm``, so the DES noise of the epoch makes it negative
+  even if there is no trend.  ``F_LOO`` comes from other nights.
+* ``iv_err``, ``iv_half_sne``: error of ``iv_mmag``, and the smallest number of supernovae that carry half its
+  weight ``sum(w F_LOO^2)``.
+* ``iv_w_mmag``, ``iv_w_err``, ``iv_w_half_sne``: the same with ``w = 1 / E_REF_PRED^2``, the DES error expected at
+  the predicted flux, which does not depend on the noise of either measurement at the epoch.  An epoch then counts
+  as its predicted S/N squared, which still favours the bright ones.
+* ``iv_cap_mmag``, ``iv_cap_err``, ``iv_cap_half_sne``: as ``iv_w``, without the epochs that the magnitude slope
+  clips (``|dm - median(dm)| >= 5 NMAD``), and with the weights of a supernova scaled down so that its total is at
+  most ``IV_SN_CAP`` times the median supernova's.  The cap limits what a bright supernova can do, the clip what a
+  grossly wrong flux can do, to which the cap alone gives no protection.  The clip is per method, so this one column
+  does not use identical epochs for all methods.
+
 ``decam_cosmology.validation.des_score.score_matched_epochs`` is not used for the statistics: it selects
 on the scored method's own S/N and drops non-positive fluxes, so two methods would see different epochs.
 
@@ -31,6 +56,18 @@ Scene-modelling fits (``campari.decam.fit_batch``) enter through ``collect_fits`
 nightly value, the night's exposures are combined with their covariance: ``(1' C^-1 f) / (1' C^-1 1)``, with
 variance ``1 / (1' C^-1 1)``.  ``C`` is the saved flux covariance with ``FLUXCALERR**2`` on its diagonal,
 because the saved matrix holds the fit (and position) terms only, not the source and host photon noise.
+
+Two options change the nightly combination; both are off by default.
+
+* ``collect_fits(total_covariance=True)`` (``--total-covariance``) takes ``C`` from ``flux_cov_total``, which fits
+  with the error model on hold next to ``flux_cov``.  It adds, off the diagonal, the errors that exposures share
+  (``campari.decam.errors``: the scene, and the flux scale on the host); ``flux_cov`` has only their variances, on
+  the diagonal of ``FLUXCALERR**2``.
+* ``common_flux=True`` (``--common-source-flux``, with ``collect_fits(source_terms=True)``).  ``FLUXCALERR`` holds
+  the supernova's own photon noise at the noisy fitted flux of each exposure, so an exposure that fluctuated low
+  gets more weight and the nightly mean is biased low (faint).  The night is combined, the source term of every
+  exposure is evaluated again at that mean, and the night is combined again.  The returned error is the second
+  one.  The position term, which also grows with the fitted flux, is left as it is.
 
     python -m campari.decam.scoring des    --fits <dir> [--fields S1 C3] [--out <dir>] ...
     python -m campari.decam.scoring debass --fits <dir> [--ladder delve-ps1] [--out <dir>] ...
@@ -109,6 +146,11 @@ BANDS = ("griz", "g", "r", "i", "z")
 COLOURS = (("g", "r"), ("r", "i"), ("i", "z"), ("g", "i"), ("r", "z"))
 THRESHOLDS = (5, 10)
 SLOPE_CLIP_NMAD = 5.0
+# Largest total weight of one supernova in ``iv_cap_mmag``, in units of the median supernova's.
+IV_SN_CAP = 3.0
+# Per-exposure columns that ``collect_fits(source_terms=True)`` adds: the source term of FLUXCALERR, and its variance
+# per unit flux.
+SOURCE_COLUMNS = ["FLUXERR_SRC", "SRC_PER_FLUX"]
 N_BOOT = 1000
 SEED = 20261208
 # Two single exposures are the same one if their MJDs agree to this (DECam readout alone is ~2.3e-4 d).
@@ -255,7 +297,8 @@ FIT_KEYS = ["MJD", "EXPNUM", "CCDNUM", "DETPOS", "IN_WINDOW", "FLUX_FLAG"]
 
 
 def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", keys_only=False,
-                 allow_mixed_config=False, windows=None, include_flagged=False):
+                 allow_mixed_config=False, windows=None, include_flagged=False, total_covariance=False,
+                 source_terms=False):
     """Read ``campari.decam.fit_batch`` outputs into the tables the scorer takes.
 
     Parameters
@@ -278,6 +321,12 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
         The window table of the fits.  Required if any of the fits is of kind "sn", unless ``include_flagged``.
     include_flagged : bool
         Keep the supernovae that ``excluded_targets`` would leave out, and those not in the window table.
+    total_covariance : bool
+        Put ``flux_cov_total`` in ``covariances`` where the file has it (else ``flux_cov``, with a log message).
+    source_terms : bool
+        Add the columns ``SOURCE_COLUMNS`` to ``table`` and ``epochs``, for ``common_flux`` in ``combine_epochs``.
+        ``SRC_PER_FLUX`` is ``FLUXERR_SRC^2 / FLUXCAL``, a constant of the exposure; where the fitted flux is not
+        positive it is the median of the target and band.
 
     Returns
     -------
@@ -320,6 +369,8 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
         raise ValueError(f"fits with different config digests {digests}; pass allow_mixed_config to mix them")
 
     summary, parts, covariances = [], [], {}
+    source_terms = source_terms and not keys_only
+    without_total = 0
     for (name, band), (directory, marker) in markers.items():
         status, message = str(marker.get("status", "failed")), str(marker.get("message", ""))
         record = {"SNID": name, "band": band, "kind": marker.get("kind", ""), "status": status, "message": message,
@@ -331,8 +382,11 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
             available = set(pq.read_schema(table_path).names)
             columns = FIT_KEYS + (["USED"] if "USED" in available else [])
             columns += [] if keys_only else ["FLUXCAL", "FLUXCALERR"]
+            columns += ["FLUXERR_SRC"] if source_terms else []
             assert_blind_columns(columns)
             frame = pq.read_table(table_path, columns=columns).to_pandas()
+            if source_terms:
+                frame["SRC_PER_FLUX"] = _source_per_flux(frame)
             conditions = [~frame["IN_WINDOW"].to_numpy(bool)]
             conditions.append(~frame["USED"].to_numpy(bool) if "USED" in frame else np.zeros(len(frame), bool))
             conditions.append(frame["FLUX_FLAG"].to_numpy(float) > 0)
@@ -349,8 +403,13 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
             cov_path = directory / f"{name}_{band}_cov.npz"
             if not keys_only and cov_path.exists():
                 with np.load(cov_path) as f:
-                    covariances[name, band] = (f["flux_cov"], f["expnum"], f["ccdnum"])
+                    matrix = "flux_cov_total" if total_covariance and "flux_cov_total" in f.files else "flux_cov"
+                    without_total += total_covariance and matrix == "flux_cov"
+                    covariances[name, band] = (f[matrix], f["expnum"], f["ccdnum"])
         summary.append(record)
+
+    if without_total:
+        SNLogger.warning(f"{without_total} of {len(covariances)} covariance files have no flux_cov_total; flux_cov used")
 
     excluded = {}
     supernovae = sorted({name for (name, _), (_, marker) in markers.items() if marker.get("kind") == "sn"})
@@ -368,6 +427,7 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
                                 "n_epochs": 0, "n_kept": 0, **{reason: 0 for reason in DROP_REASONS}})  # fmt: skip
 
     fluxes = [] if keys_only else ["FLUXCAL", "FLUXCALERR"]
+    fluxes += SOURCE_COLUMNS if source_terms else []
     columns = ["SNID", "band", "EXPNUM", "CCDNUM", "det", "MJD", "NIGHT", "kind", *fluxes]
     if parts:
         epochs = pd.concat(parts, ignore_index=True).rename(columns={"DETPOS": "det"})
@@ -383,8 +443,20 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
     return FitCollection(table, summary, covariances, epochs, digests, excluded)
 
 
-def _night_covariance(group, covariances):
-    """Covariance of the rows of ``group`` (one SN and band), or None if it cannot be had."""
+def _source_per_flux(frame):
+    """FLUXERR_SRC^2 / FLUXCAL of each epoch of one fit table; its median where the flux is not positive."""
+    flux, source = frame["FLUXCAL"].to_numpy(float), frame["FLUXERR_SRC"].to_numpy(float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = np.where((flux > 0) & np.isfinite(source), source**2 / flux, np.nan)
+    known = ratio[np.isfinite(ratio)]
+    return np.where(np.isfinite(ratio), ratio, np.median(known) if len(known) else 0.0)
+
+
+def _night_covariance(group, covariances, variance=None):
+    """Covariance of the rows of ``group`` (one SN and band), or None if it cannot be had.
+
+    ``variance`` replaces ``FLUXCALERR**2`` on the diagonal.
+    """
     entry = covariances.get((group["SNID"].iloc[0], group["band"].iloc[0]))
     if entry is None:
         return None
@@ -395,11 +467,11 @@ def _night_covariance(group, covariances):
     except KeyError:
         return None
     covariance = matrix[np.ix_(rows, rows)].astype(float)
-    np.fill_diagonal(covariance, group["FLUXCALERR"].to_numpy(float) ** 2)
+    np.fill_diagonal(covariance, group["FLUXCALERR"].to_numpy(float) ** 2 if variance is None else variance)
     return covariance if np.all(np.isfinite(covariance)) else None
 
 
-def combine_epochs(group, covariances=None):
+def combine_epochs(group, covariances=None, common_flux=False):
     """Minimum-variance mean of the fluxes of one SN, band and night.
 
     Parameters
@@ -408,6 +480,9 @@ def combine_epochs(group, covariances=None):
         SNID, band, FLUXCAL, FLUXCALERR, and EXPNUM and CCDNUM if ``covariances`` is given.
     covariances : dict, optional
         ``FitCollection.covariances``.  None means the epochs are independent (inverse-variance mean).
+    common_flux : bool
+        Evaluate the source photon noise of all exposures at the mean flux of the night (two passes, see the module
+        docstring).  Needs the columns ``SOURCE_COLUMNS``; single epochs are returned as they are.
 
     Returns
     -------
@@ -420,10 +495,26 @@ def combine_epochs(group, covariances=None):
     variance = group["FLUXCALERR"].to_numpy(float) ** 2
     if len(flux) == 1:
         return float(flux[0]), float(np.sqrt(variance[0])), "single"
+    first = _weighted_mean(group, flux, variance, covariances)
+    if not common_flux:
+        return first
+    missing = [column for column in SOURCE_COLUMNS if column not in group]
+    if missing:
+        raise ValueError(f"common_flux needs the columns {missing}: use collect_fits(source_terms=True)")
+    source = np.nan_to_num(group["FLUXERR_SRC"].to_numpy(float)) ** 2
+    per_flux = np.nan_to_num(group["SRC_PER_FLUX"].to_numpy(float))
+    variance = np.maximum(variance - source, 0.0) + per_flux * max(first[0], 0.0)
+    if not np.all(variance > 0):  # nothing but source noise, and a night without flux: keep the first pass
+        return first
+    return _weighted_mean(group, flux, variance, covariances, replace_diagonal=True)
+
+
+def _weighted_mean(group, flux, variance, covariances, replace_diagonal=False):
+    """(flux, error, weighting) of several epochs with the given variances (see ``combine_epochs``)."""
     weighting = "diagonal"
     if covariances is not None:
         weighting = "diagonal_fallback"
-        covariance = _night_covariance(group, covariances)
+        covariance = _night_covariance(group, covariances, variance if replace_diagonal else None)
         if covariance is not None:
             try:
                 np.linalg.cholesky(covariance)
@@ -436,11 +527,12 @@ def combine_epochs(group, covariances=None):
     return float(weight @ flux / weight.sum()), float(np.sqrt(1.0 / weight.sum())), weighting
 
 
-def combine_nightly(table, covariances=None, key=("SNID", "band", "NIGHT", "CCDNUM")):
+def combine_nightly(table, covariances=None, key=("SNID", "band", "NIGHT", "CCDNUM"), common_flux=False):
     """One row per ``key``: FLUXCAL, FLUXCALERR, n (exposures) and weighting (see ``combine_epochs``)."""
     key = list(key)
     records = [
-        (*index, *combine_epochs(group, covariances), len(group)) for index, group in table.groupby(key, sort=True)
+        (*index, *combine_epochs(group, covariances, common_flux), len(group))
+        for index, group in table.groupby(key, sort=True)
     ]
     out = pd.DataFrame(records, columns=[*key, "FLUXCAL", "FLUXCALERR", "weighting", "n"])
     fallback = int((out["weighting"] == "diagonal_fallback").sum())
@@ -449,7 +541,7 @@ def combine_nightly(table, covariances=None, key=("SNID", "band", "NIGHT", "CCDN
     return out
 
 
-def align_method(bench, table, covariances=None, details=False):
+def align_method(bench, table, covariances=None, details=False, common_flux=False):
     """Put a method's per-exposure fluxes on the benchmark rows.
 
     Parameters
@@ -463,6 +555,8 @@ def align_method(bench, table, covariances=None, details=False):
         ``FitCollection.covariances``, for the nightly means.
     details : bool
         Also return the weighting of every row (see ``combine_epochs``; "" where unmatched).
+    common_flux : bool
+        For the nightly means, see ``combine_epochs``.
 
     Returns
     -------
@@ -472,6 +566,8 @@ def align_method(bench, table, covariances=None, details=False):
         CCDNUM keeps overlapping pointings apart.  Unmatched rows are NaN.
     """
     columns = ["SNID", "band", "EXPNUM", "CCDNUM", "MJD", "FLUXCAL", "FLUXCALERR"]
+    if common_flux:
+        columns += [c for c in SOURCE_COLUMNS if c in table]
     work = table[columns].copy()
     work["SNID"] = work["SNID"].astype(str).str.strip()
     good = np.isfinite(work["FLUXCAL"]) & np.isfinite(work["FLUXCALERR"]) & (work["FLUXCALERR"] > 0)
@@ -484,7 +580,7 @@ def align_method(bench, table, covariances=None, details=False):
     night_key = ["SNID", "band", "NIGHT", "CCDNUM"]
     single = (bench["match"] == "same_exposure").to_numpy()
     wanted = bench.loc[~single, night_key].drop_duplicates()
-    nightly = combine_nightly(work.merge(wanted, on=night_key), covariances, night_key)
+    nightly = combine_nightly(work.merge(wanted, on=night_key), covariances, night_key, common_flux)
     by_night = bench[night_key].merge(nightly, on=night_key, how="left", validate="many_to_one")
     by_exposure = bench[exposure_key].merge(
         work[exposure_key + ["FLUXCAL", "FLUXCALERR"]], on=exposure_key, how="left", validate="many_to_one"
@@ -539,7 +635,7 @@ def cluster_bootstrap(groups, statistic, n_boot=N_BOOT, seed=SEED):
     return np.std(np.asarray(draws), axis=0, ddof=1)
 
 
-def _resolve(bench, methods):
+def _resolve(bench, methods, common_flux=False):
     """{name: (flux, err)} aligned with ``bench`` and the mask of rows where every method is usable."""
     if not methods:
         raise ValueError("no methods given")
@@ -548,9 +644,9 @@ def _resolve(bench, methods):
     common = common.to_numpy()
     for name, source in methods.items():
         if isinstance(source, FitCollection):
-            flux, err, _ = align_method(bench, source.table, source.covariances)
+            flux, err, _ = align_method(bench, source.table, source.covariances, common_flux=common_flux)
         elif isinstance(source, pd.DataFrame):
-            flux, err, _ = align_method(bench, source)
+            flux, err, _ = align_method(bench, source, common_flux=common_flux)
         else:
             flux, err = (bench[column].to_numpy(float) for column in source)
         arrays[name] = (flux, err)
@@ -562,7 +658,61 @@ def _offsets(bench, flux):
     return MMAG * (bench["F_REF"].to_numpy(float) - flux) / bench["F_LOO"].to_numpy(float)
 
 
-def score_methods(bench, methods, thresholds=THRESHOLDS, bands=BANDS, fields=None, n_boot=N_BOOT, seed=SEED):
+def flux_scale_weights(snid, f_loo, e_pred, sn_cap=None):
+    """Weights ``1 / e_pred^2`` of the flux-scale slope; with ``sn_cap``, a supernova's total ``w f_loo^2`` is held
+    to at most ``sn_cap`` times the median supernova's."""
+    f_loo, e_pred = np.asarray(f_loo, float), np.asarray(e_pred, float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        weight = np.where(np.isfinite(e_pred) & (e_pred > 0), 1.0 / e_pred**2, 0.0)
+    if sn_cap is None:
+        return weight
+    codes = pd.factorize(snid)[0]
+    total = np.bincount(codes, weight * f_loo**2)
+    median = np.median(total[total > 0]) if np.any(total > 0) else 0.0
+    scale = np.minimum(1.0, np.divide(sn_cap * median, total, out=np.ones_like(total), where=total > 0))
+    return weight * scale[codes]
+
+
+def supernovae_with_half_the_weight(snid, leverage):
+    """Smallest number of supernovae whose summed ``leverage`` reaches half of the total."""
+    codes = pd.factorize(snid)[0]
+    total = np.sort(np.bincount(codes, np.nan_to_num(leverage)))[::-1]
+    return int(np.searchsorted(np.cumsum(total), 0.5 * total.sum()) + 1)
+
+
+def _extra_statistics(sn, flux, f_ref, f_loo, e_pred, dm, n_boot, seed):
+    """The columns of ``score_methods(extra_stats=True)`` for one selection of rows."""
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mag = ZP_FLUXCAL - 2.5 * np.log10(f_loo)
+    weights = {
+        "iv": np.ones(len(flux)),
+        "iv_w": flux_scale_weights(sn, f_loo, e_pred),
+        "iv_cap": flux_scale_weights(sn, f_loo, e_pred, IV_SN_CAP),
+    }
+
+    spread = SLOPE_CLIP_NMAD * nmad(dm)
+    if spread > 0:  # the clip of magnitude_slope, for the capped estimate only
+        weights["iv_cap"] = np.zeros(len(flux))
+        kept = np.abs(dm - np.median(dm)) < spread
+        weights["iv_cap"][kept] = flux_scale_weights(sn[kept], f_loo[kept], e_pred[kept], IV_SN_CAP)
+
+    def statistic(i):
+        slopes = [flux_ratio_to_mmag(iv_flux_scale_slope(flux[i], f_ref[i], f_loo[i], w[i])) for w in weights.values()]
+        return (magnitude_slope(mag[i], dm[i]), *slopes)
+
+    values = statistic(np.arange(len(flux)))
+    errors = np.broadcast_to(cluster_bootstrap(sn, statistic, n_boot, seed), len(values))
+    out = {"slope_loo": values[0], "slope_loo_err": errors[0]}
+    for (name, weight), value, error in zip(weights.items(), values[1:], errors[1:]):
+        if name != "iv":  # iv_mmag is already in the table
+            out[f"{name}_mmag"] = value
+        out[f"{name}_err"] = error
+        out[f"{name}_half_sne"] = supernovae_with_half_the_weight(sn, weight * f_loo**2)
+    return out
+
+
+def score_methods(bench, methods, thresholds=THRESHOLDS, bands=BANDS, fields=None, n_boot=N_BOOT, seed=SEED,
+                  common_flux=False, extra_stats=False):
     """Score one or more methods against DES on the identical set of epochs.
 
     Parameters
@@ -581,6 +731,10 @@ def score_methods(bench, methods, thresholds=THRESHOLDS, bands=BANDS, fields=Non
         Restrict to these DES fields.
     n_boot, seed : int
         Supernova bootstrap.  Methods share the same draws.
+    common_flux : bool
+        Nightly means with the source noise at the night's flux, see ``combine_epochs``.
+    extra_stats : bool
+        Add the columns of the module docstring (``slope_loo``, ``iv_w_mmag``, ``iv_cap_mmag``, errors).
 
     Returns
     -------
@@ -588,7 +742,7 @@ def score_methods(bench, methods, thresholds=THRESHOLDS, bands=BANDS, fields=Non
         ``scores``: one row per (method, threshold, band).  ``differences``: one row per method pair,
         for the per-epoch ``dm(a) - dm(b)`` and the difference of the two medians.
     """
-    arrays, common = _resolve(bench, methods)
+    arrays, common = _resolve(bench, methods, common_flux)
     f_ref, e_ref = bench["F_REF"].to_numpy(float), bench["E_REF"].to_numpy(float)
     f_loo = bench["F_LOO"].to_numpy(float)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -629,6 +783,11 @@ def score_methods(bench, methods, thresholds=THRESHOLDS, bands=BANDS, fields=Non
                         "iv_mmag": flux_ratio_to_mmag(iv),
                     }
                 )
+                if extra_stats:
+                    e_pred = bench["E_REF_PRED"].to_numpy(float)[rows]
+                    scores[-1].update(
+                        _extra_statistics(sn, flux[rows], f_ref[rows], f_loo[rows], e_pred, dm, n_boot, seed)
+                    )
             names = list(arrays)
             for k, a in enumerate(names):
                 for b in names[k + 1 :]:
@@ -657,7 +816,8 @@ def score_methods(bench, methods, thresholds=THRESHOLDS, bands=BANDS, fields=Non
     return pd.DataFrame(scores), pd.DataFrame(differences)
 
 
-def score_colours(bench, methods, thresholds=THRESHOLDS, fields=None, n_boot=N_BOOT, seed=SEED):
+def score_colours(bench, methods, thresholds=THRESHOLDS, fields=None, n_boot=N_BOOT, seed=SEED,
+                  common_flux=False):
     """Same-night colour offsets ``dm(a) - dm(b)`` for each method on the identical epochs.
 
     Parameters are those of ``score_methods``.
@@ -668,7 +828,7 @@ def score_colours(bench, methods, thresholds=THRESHOLDS, fields=None, n_boot=N_B
         One row per (method, threshold, colour) with the paired median, its supernova-bootstrap error,
         the number of pairs and of supernovae.
     """
-    arrays, common = _resolve(bench, methods)
+    arrays, common = _resolve(bench, methods, common_flux)
     in_field = np.ones(len(bench), bool) if fields is None else bench["FIELD"].isin(fields).to_numpy()
     out = []
     for threshold in thresholds:
@@ -758,7 +918,7 @@ def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None, keys_only=False):
 
 def _method_table(table):
     """Normalise a method table: finite rows with positive errors, NIGHT from MJD, kind default 'single'."""
-    wanted = ("SNID", "band", "MJD", "kind", "det", "EXPNUM", "CCDNUM", "FLUXCAL", "FLUXCALERR")
+    wanted = ("SNID", "band", "MJD", "kind", "det", "EXPNUM", "CCDNUM", "FLUXCAL", "FLUXCALERR", *SOURCE_COLUMNS)
     columns = [c for c in wanted if c in table]
     assert_blind_columns(columns)
     work = table[columns].copy()
@@ -793,7 +953,7 @@ def _unpack(method):
     return (method.table, method.covariances) if isinstance(method, FitCollection) else (method, None)
 
 
-def join_pair(a, b):
+def join_pair(a, b, common_flux=False):
     """Match two methods' light curves epoch by epoch.
 
     Single exposures of both are matched on (SNID, band) and MJD within ``MJD_TOLERANCE``; nightly rows of
@@ -801,6 +961,8 @@ def join_pair(a, b):
     remaining single exposures on that (SNID, band, night), with their covariance if that method is a
     ``FitCollection`` (see ``combine_epochs``); where two nightly rows share a night (overlapping pointings)
     and both tables carry ``det``, exposures on the same detector are used.
+
+    ``common_flux`` is passed to ``combine_epochs``.
 
     Returns
     -------
@@ -841,7 +1003,7 @@ def join_pair(a, b):
                 group = group[group["det"] == row.det]
                 if group.empty:
                     continue
-            flux, err, weighting = combine_epochs(group, cov_b if a_is_nightly else cov_a)
+            flux, err, weighting = combine_epochs(group, cov_b if a_is_nightly else cov_a, common_flux)
             if a_is_nightly:
                 add(row, row.FLUXCAL, row.FLUXCALERR, flux, err, -1, weighting)
             else:
@@ -855,7 +1017,8 @@ def join_pair(a, b):
     return joined, a[~a.index.isin(list(used_a))], b[~b.index.isin(list(used_b))]
 
 
-def score_pair(a, b, selection="loo", loo_from=None, thresholds=THRESHOLDS, bands=BANDS, n_boot=N_BOOT, seed=SEED):
+def score_pair(a, b, selection="loo", loo_from=None, thresholds=THRESHOLDS, bands=BANDS, n_boot=N_BOOT, seed=SEED,
+               common_flux=False):
     """Compare two methods on the same epochs with no external reference.
 
     Parameters
@@ -871,7 +1034,7 @@ def score_pair(a, b, selection="loo", loo_from=None, thresholds=THRESHOLDS, band
         differ, because ``cov(mean, difference) = (var_a - var_b) / 4``.
     loo_from : DataFrame, optional
         The SFFT light curve that gives ``F_LOO``; default ``b``.
-    thresholds, bands, n_boot, seed
+    thresholds, bands, n_boot, seed, common_flux
         As in ``score_methods``.
 
     Returns
@@ -885,7 +1048,7 @@ def score_pair(a, b, selection="loo", loo_from=None, thresholds=THRESHOLDS, band
     """
     if selection not in ("loo", "mean"):
         raise ValueError(f"selection must be 'loo' or 'mean', not {selection!r}")
-    joined, a_only, b_only = join_pair(a, b)
+    joined, a_only, b_only = join_pair(a, b, common_flux)
     f_a, e_a = joined["F_a"].to_numpy(float), joined["E_a"].to_numpy(float)
     f_b, e_b = joined["F_b"].to_numpy(float), joined["E_b"].to_numpy(float)
 
@@ -1071,7 +1234,8 @@ def _run_des(args, record):
     # only the files of benchmark supernovae are opened
     fits = collect_fits(args.fits, names=sorted(set(names_of["SNID"])), keys_only=args.dry_run,
                         allow_mixed_config=args.allow_mixed_config, windows=args.windows,
-                        include_flagged=args.include_flagged)
+                        include_flagged=args.include_flagged, total_covariance=args.total_covariance,
+                        source_terms=args.common_source_flux)
     # flagged supernovae of the benchmark, fitted or not
     flagged = {} if args.include_flagged else excluded_targets(args.windows)
     flagged = {n: r for n, r in flagged.items() if n in set(names_of["SNID"])} | fits.excluded
@@ -1103,8 +1267,10 @@ def _run_des(args, record):
 
     bench = load_benchmark(args.benchmark, args.cids)
     methods = {"smp": fits, "sfft": SFFT}
-    scores, differences = score_methods(bench, methods, fields=args.fields, n_boot=args.n_boot)
-    colours = score_colours(bench, methods, fields=args.fields, n_boot=args.n_boot)
+    common = args.common_source_flux
+    scores, differences = score_methods(bench, methods, fields=args.fields, n_boot=args.n_boot, common_flux=common,
+                                        extra_stats=args.extra_stats)
+    colours = score_colours(bench, methods, fields=args.fields, n_boot=args.n_boot, common_flux=common)
     weighting = align_method(bench, fits.table, fits.covariances, details=True)[3]
     record["weighting"] = pd.Series(weighting[weighting != ""]).value_counts().to_dict()
     tables.update(scores=scores, differences=differences, colours=colours)
@@ -1118,7 +1284,8 @@ def _run_debass(args, record):
     sfft = load_debass_sfft(args.ladder, points=args.points, keys_only=args.dry_run)
     fits = collect_fits(args.fits, names=sorted(set(sfft["SNID"])), keys_only=args.dry_run,
                         allow_mixed_config=args.allow_mixed_config, windows=args.windows,
-                        include_flagged=args.include_flagged)
+                        include_flagged=args.include_flagged, total_covariance=args.total_covariance,
+                        source_terms=args.common_source_flux)
     record.update(config_digests=list(fits.digests), ladder=args.ladder, sfft_counts=sfft.attrs.get("counts"))
     fitted = set(fits.summary.loc[fits.summary["status"] != "missing", "SNID"])
     everything = sfft[sfft["SNID"].isin(fitted)].reset_index(drop=True)
@@ -1144,10 +1311,11 @@ def _run_debass(args, record):
                   "rows in both without the exclusion:", _show(tables["coverage_without_exclusion_band"])]
         return tables, lines
     for selection in ("loo", "mean"):
-        scores, completeness = score_pair(fits, reference, selection=selection, n_boot=args.n_boot)
+        scores, completeness = score_pair(fits, reference, selection=selection, n_boot=args.n_boot,
+                                          common_flux=args.common_source_flux)
         tables[f"scores_{selection}"], tables[f"completeness_{selection}"] = scores, completeness
         lines += [f"\nSMP - SFFT, {selection} selection:", _show(scores), "completeness:", _show(completeness)]
-    weighting = join_pair(fits, reference)[0]["weighting"].value_counts().to_dict()
+    weighting = join_pair(fits, reference, args.common_source_flux)[0]["weighting"].value_counts().to_dict()
     record["weighting"] = weighting
     lines.append(f"\nnightly weighting over joined rows: {weighting}")
     return tables, lines
@@ -1168,6 +1336,12 @@ def main(argv=None):
         sub.add_argument("--include-flagged", action="store_true",
                          help="keep supernovae marked by the window table's blind flags")
         sub.add_argument("--n-boot", type=int, default=N_BOOT)
+        sub.add_argument("--total-covariance", action="store_true",
+                         help="combine a night's exposures with flux_cov_total, with the errors that they share")
+        sub.add_argument("--common-source-flux", action="store_true",
+                         help="evaluate the source noise of a night's exposures at the night's mean flux")
+    des.add_argument("--extra-stats", action="store_true",
+                     help="add slope_loo and the weighted and capped flux-scale slopes with their errors")
     des.add_argument("--fields", nargs="+", help="DES fields, e.g. S1 C3")
     des.add_argument("--benchmark", default=DEFAULT_BENCHMARK)
     des.add_argument("--cids")
@@ -1183,7 +1357,8 @@ def main(argv=None):
         parser.error("give --windows <table of the fits> so that flagged supernovae are left out, or --include-flagged")
     record = {"command": args.command, "dry_run": args.dry_run, "frozen_tag": tag or None, "fits": args.fits,
               "windows": args.windows, "include_flagged": args.include_flagged, "n_boot": args.n_boot,
-              "argv": list(sys.argv[1:] if argv is None else argv)}
+              "argv": list(sys.argv[1:] if argv is None else argv), "total_covariance": args.total_covariance,
+              "common_source_flux": args.common_source_flux}
     tables, lines = (_run_des if args.command == "des" else _run_debass)(args, record)
     lines.insert(1, f"settings frozen tag: {tag or 'none (dry run)'}")
     _write(args.out, tables, lines, record)
