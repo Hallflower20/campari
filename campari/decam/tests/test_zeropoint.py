@@ -208,3 +208,17 @@ def test_psf_model_error_cancels(model, tmp_path):
     assert abs(ratio.mean() - 1) > 0.02
     bright = flux > 1e4
     assert abs(ratio[~bright].mean() / ratio[bright].mean() - 1) < 0.002
+
+
+def test_gaia_zeropoint_offset():
+    stars = pd.DataFrame({
+        "pos_source": ["GAIA", "GAIA", "DES_Y6", "DES_Y6"],
+        "residual": [0.001, 0.001, -0.003, -0.003],
+        "inst_err": [0.002, 0.002, 0.002, 0.002],
+        "ref_err": [0.002, 0.002, 0.002, 0.002],
+        "below_snr_cap": [True, True, True, True],
+    })
+    delta, n_all, n_gaia = zpt.gaia_zeropoint_offset(stars)
+    assert (n_all, n_gaia) == (4, 2)
+    assert delta == pytest.approx(-0.002, abs=1e-9)
+    assert np.isnan(zpt.gaia_zeropoint_offset(pd.DataFrame())[0])

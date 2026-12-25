@@ -290,7 +290,7 @@ def test_input_positions_from_a_table(tmp_path):
         fb.fit_batch(**run, out_dir=tmp_path / "table_band", fit_position="band")
 
     # Too far from the position the stamps were cut around: the fit fails with a message, it does not move there.
-    far = table.assign(dec=table["dec"] + 6 * scale)
+    far = table.assign(dec=table["dec"] + 8 * scale)
     result = fb.fit_batch(**run, out_dir=tmp_path / "far", positions=far).iloc[0]
     assert result["status"] == "failed" and "px from the bundle" in result["message"]
     with pytest.raises(ValueError, match="repeated"):

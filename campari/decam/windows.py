@@ -127,13 +127,13 @@ def light_intervals(light_windows=DEFAULT_LIGHT_WINDOWS, association=DEFAULT_ASS
 
     association : table with REQ (the pipeline's id) and SNID (the target name), or None if the pipeline's ids are
         already the target names
-    pad_before, pad_after : days before the first and after the last night with light. The saved lo and hi hold the
-        pipeline's own paddings (PIPELINE_PAD) and are moved by the difference.
+    pad_before, pad_after : days before the first and after the last night with light (replacing PIPELINE_PAD)
     """
-    windows = _read(light_windows, ["SNID", "lo", "hi"])
+    windows = (light_windows[["SNID", "lo", "hi"]].copy() if isinstance(light_windows, pd.DataFrame)
+               else _read(light_windows, ["SNID", "lo", "hi"]))
     names = _to_target_names(windows["SNID"], association)
-    windows["lo"] += PIPELINE_PAD[0] - pad_before
-    windows["hi"] += pad_after - PIPELINE_PAD[1]
+    windows["lo"] = windows["lo"].to_numpy(float) + PIPELINE_PAD[0] - pad_before
+    windows["hi"] = windows["hi"].to_numpy(float) + pad_after - PIPELINE_PAD[1]
     return {name: merge_intervals(rows["lo"], rows["hi"]) for name, rows in windows.groupby(names)}
 
 
@@ -313,11 +313,14 @@ def make_windows(targets, light_windows=DEFAULT_LIGHT_WINDOWS, measured=DEFAULT_
                  association=DEFAULT_ASSOCIATION, seasons=DEFAULT_SEASONS, seed=DEFAULT_SEED, points=DEFAULT_POINTS,
                  pad_before=PAD_BEFORE, pad_after=PAD_AFTER, free_threshold=FREE_THRESHOLD,
                  flag_threshold=FLAG_THRESHOLD, coherent_nights=COHERENT_NIGHTS, coherent_days=COHERENT_DAYS,
-                 coherent_snr=COHERENT_SNR):
+                 coherent_snr=COHERENT_SNR, gaia_pm=False, calibration_root=None, pm_min_masyr=20.0,
+                 pm_radius_arcsec=3.0):
     """Windows table for a DataFrame of targets with columns name and kind ("sn", "star" or "blank").
 
     See the module docstring for the output columns. A supernova without a pipeline window keeps its pseudo-season,
     with no season freed; if the pipeline measured it, its diagnostic columns still say what its flux shows.
+    With `gaia_pm=True` (requires `ra` and `dec` on `targets`), attaches Gaia high-proper-motion neighbour columns
+    (`mstar_pm_flag`, `mstar_pm_sep_arcsec`, `mstar_pm_masyr`, `mstar_pm_gmag`).
     """
     names = targets["name"].astype(str).str.strip()
     kinds = targets["kind"].astype(str)
@@ -326,6 +329,8 @@ def make_windows(targets, light_windows=DEFAULT_LIGHT_WINDOWS, measured=DEFAULT_
     unknown = set(kinds) - {"sn", "star", "blank"}
     if unknown:
         raise ValueError(f"Unknown target kinds {sorted(unknown)}")
+    if gaia_pm and not {"ra", "dec"} <= set(targets.columns):
+        raise ValueError("gaia_pm=True requires columns 'ra' and 'dec' in targets")
 
     light, measured_names, measurements = {}, set(), {}
     if (kinds == "sn").any():
@@ -363,8 +368,18 @@ def make_windows(targets, light_windows=DEFAULT_LIGHT_WINDOWS, measured=DEFAULT_
                      **dark_light(measured_rows, intervals, flag_threshold, coherent_nights, coherent_days,
                                   coherent_snr, seasons=found),
                      "window_rule": rule})  # fmt: skip
-    return pd.DataFrame(rows, columns=[*WINDOW_COLUMNS, "has_pipeline_window", "n_lit_seasons_freed", *DARK_COLUMNS,
-                                       "window_rule"])
+    out = pd.DataFrame(rows, columns=[*WINDOW_COLUMNS, "has_pipeline_window", "n_lit_seasons_freed", *DARK_COLUMNS,
+                                      "window_rule"])
+    if gaia_pm:
+        from decam_cosmology.calibration.moving_stars import query_gaia_pm_targets
+
+        pm = query_gaia_pm_targets(targets[["ra", "dec"]], calibration_root=calibration_root,
+                                   radius_arcsec=pm_radius_arcsec, pm_min_masyr=pm_min_masyr)
+        out["mstar_pm_flag"] = pm["MSTAR_PM_FLAG"].to_numpy(bool)
+        out["mstar_pm_sep_arcsec"] = pm["MSTAR_PM_SEP_ARCSEC"].to_numpy(float)
+        out["mstar_pm_masyr"] = pm["MSTAR_PM_MASYR"].to_numpy(float)
+        out["mstar_pm_gmag"] = pm["MSTAR_PM_GMAG"].to_numpy(float)
+    return out
 
 
 def read_windows(tables):
@@ -436,13 +451,21 @@ def main(argv=None):
     parser.add_argument("--coherent-nights", type=int, default=COHERENT_NIGHTS, help="nights of coherent dark light")
     parser.add_argument("--coherent-days", type=float, default=COHERENT_DAYS, help="days that hold them")
     parser.add_argument("--coherent-snr", type=float, default=COHERENT_SNR, help="band-combined S/N of such a night")
+    parser.add_argument("--gaia-pm", action="store_true",
+                        help="attach Gaia high-proper-motion neighbour flags (mstar_pm_flag, ...)")
+    parser.add_argument("--calibration-root", help="catalogue root for --gaia-pm (default: package config)")
+    parser.add_argument("--pm-min-masyr", type=float, default=20.0, help="proper-motion threshold for --gaia-pm")
+    parser.add_argument("--pm-radius-arcsec", type=float, default=3.0, help="match radius for --gaia-pm")
     args = parser.parse_args(argv)
 
-    targets = pd.concat([_read(p, ["name", "kind"]) for p in args.targets], ignore_index=True)
+    cols = ["name", "kind", "ra", "dec"] if args.gaia_pm else ["name", "kind"]
+    targets = pd.concat([_read(p, cols) for p in args.targets], ignore_index=True)
     association = None if str(args.association).lower() == "none" else args.association
     table = make_windows(targets, args.light_windows, args.measured, association, args.seasons, args.seed,
                          args.points, args.pad_before, args.pad_after, args.free_threshold, args.flag_threshold,
-                         args.coherent_nights, args.coherent_days, args.coherent_snr)
+                         args.coherent_nights, args.coherent_days, args.coherent_snr, gaia_pm=args.gaia_pm,
+                         calibration_root=args.calibration_root, pm_min_masyr=args.pm_min_masyr,
+                         pm_radius_arcsec=args.pm_radius_arcsec)
     out = pathlib.Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.suffix == ".parquet":

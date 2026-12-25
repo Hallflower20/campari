@@ -157,7 +157,7 @@ SEED = 20261208
 MJD_TOLERANCE = 5e-4
 
 
-def load_benchmark(table=DEFAULT_BENCHMARK, cid_list=None, sfft="export", export=None):
+def load_benchmark(table=DEFAULT_BENCHMARK, cid_list=None, sfft="export", export=None, psf_chromatic=False):
     """Load the cosmology-list rows of the matched-epoch table, reading only the columns needed.
 
     Parameters
@@ -170,6 +170,9 @@ def load_benchmark(table=DEFAULT_BENCHMARK, cid_list=None, sfft="export", export
         Where ``F_SFFT``/``E_SFFT`` come from (see the module docstring).
     export : path, optional
         Export points table; default ``export_zp27.5/points.parquet`` beside ``table``.
+    psf_chromatic : bool
+        Apply the star-calibrated chromatic PSF-shape correction symmetrically to ``F_SFFT``/``E_SFFT`` (evaluated on
+        SFFT's own ``g - i`` fluxes with identical clamping) and store ``attrs["chrom_stats"]``.
 
     Returns
     -------
@@ -177,6 +180,12 @@ def load_benchmark(table=DEFAULT_BENCHMARK, cid_list=None, sfft="export", export
         One row per benchmark epoch with the columns in ``BENCHMARK_COLUMNS`` (renamed).
     """
     columns = list(BENCHMARK_COLUMNS)
+    if psf_chromatic:
+        schema = set(pq.read_schema(assert_blind_path(table)).names)
+        missing_chrom = {"AIRMASS", "FWHM"} - schema
+        if missing_chrom:
+            raise ValueError(f"{table} lacks {sorted(missing_chrom)} required for psf_chromatic=True")
+        columns += ["AIRMASS", "FWHM"]
     frame = _des_field(_read_benchmark_columns(table, columns).rename(columns=BENCHMARK_COLUMNS))
     cid_path = assert_blind_path(cid_list or data_file("des_sn5yr_hd_cids.csv"))
     cids = pd.read_csv(cid_path, comment="#", dtype=str)
@@ -188,7 +197,12 @@ def load_benchmark(table=DEFAULT_BENCHMARK, cid_list=None, sfft="export", export
         frame = _sfft_from_export(frame, export or Path(table).parent / EXPORT_POINTS)
     elif sfft != "matched":
         raise ValueError(f"sfft must be 'export' or 'matched', not {sfft!r}")
-    return frame.drop(columns=["dir"])
+    out = frame.drop(columns=["dir"])
+    if psf_chromatic:
+        out, sfft_stats = _apply_table_psf_chromatic(out, flux_col="F_SFFT", err_col="E_SFFT", label="sfft")
+        out = out.drop(columns=["AIRMASS", "FWHM"])
+        out.attrs["chrom_stats"] = sfft_stats
+    return out
 
 
 # The DES field (C3, S1, ...) of every row. In the 2026-12-19 matched-epoch table the column FIELD holds the name of
@@ -257,24 +271,29 @@ class FitCollection(NamedTuple):
     epochs: pd.DataFrame
     digests: tuple
     excluded: dict
+    chrom_stats: dict | None = None
 
 
 # column of the window table -> the value that leaves a supernova out
 EXCLUSION_FLAGS = {"has_pipeline_window": False, "coherent_dark_light": True, "dark_light_flag": True}
+MOVING_STAR_COLUMNS = ("mstar_pm_flag", "MSTAR_PM_FLAG")
 
 
-def excluded_targets(windows):
+def excluded_targets(windows, exclude_moving_stars=False):
     """{name: "reason;reason"} of the supernovae of a window table that are left out of comparisons.
 
     Parameters
     ----------
     windows : path, DataFrame or list of them
         As written by ``campari.decam.windows``.
+    exclude_moving_stars : bool
+        Also exclude targets marked by a Gaia high-proper-motion neighbour column (``mstar_pm_flag`` or
+        ``MSTAR_PM_FLAG``) when present in ``windows``.
 
     A supernova whose static scene holds its own light, or whose window sits on the wrong season, gets a biased
-    scene-model flux through no fault of the method.  The exclusion is by these three blind columns and nothing else:
-    ``has_pipeline_window`` false, ``coherent_dark_light`` true, ``dark_light_flag`` true.  They come from the SFFT
-    pipeline's own fluxes only; no DES or SMP flux and no comparison enters them.
+    scene-model flux through no fault of the method.  The exclusion is by these blind columns and nothing else:
+    ``has_pipeline_window`` false, ``coherent_dark_light`` true, ``dark_light_flag`` true (and optionally
+    ``mstar_pm_flag`` true, from Gaia proper motions only).  No DES or SMP flux and no comparison enters them.
     """
     table = read_windows(windows)
     missing = [column for column in EXCLUSION_FLAGS if column not in table]
@@ -289,6 +308,14 @@ def excluded_targets(windows):
         reason = f"no_{column[4:]}" if column == "has_pipeline_window" else column
         for name in table.loc[table[column].astype(bool) == bad, "name"]:
             out[name] = f"{out[name]};{reason}" if name in out else reason
+    if exclude_moving_stars:
+        pm_cols = [c for c in MOVING_STAR_COLUMNS if c in table]
+        if not pm_cols:
+            raise ValueError(f"exclude_moving_stars=True needs one of {MOVING_STAR_COLUMNS} in the window table "
+                             "(build windows with --gaia-pm)")
+        pm_flag = table[pm_cols[0]].fillna(False).astype(bool)
+        for name in table.loc[pm_flag, "name"]:
+            out[name] = f"{out[name]};mstar_pm_flag" if name in out else "mstar_pm_flag"
     return out
 
 
@@ -298,7 +325,7 @@ FIT_KEYS = ["MJD", "EXPNUM", "CCDNUM", "DETPOS", "IN_WINDOW", "FLUX_FLAG"]
 
 def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", keys_only=False,
                  allow_mixed_config=False, windows=None, include_flagged=False, total_covariance=False,
-                 source_terms=False):
+                 source_terms=False, exclude_moving_stars=False, psf_chromatic=False):
     """Read ``campari.decam.fit_batch`` outputs into the tables the scorer takes.
 
     Parameters
@@ -383,6 +410,11 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
             columns = FIT_KEYS + (["USED"] if "USED" in available else [])
             columns += [] if keys_only else ["FLUXCAL", "FLUXCALERR"]
             columns += ["FLUXERR_SRC"] if source_terms else []
+            if psf_chromatic and not keys_only:
+                missing_chrom = {"AIRMASS", "FWHM"} - available
+                if missing_chrom:
+                    raise ValueError(f"{table_path} lacks {sorted(missing_chrom)} required for psf_chromatic=True")
+                columns += ["AIRMASS", "FWHM"]
             assert_blind_columns(columns)
             frame = pq.read_table(table_path, columns=columns).to_pandas()
             if source_terms:
@@ -417,7 +449,7 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
         if windows is None:
             raise ValueError("supernova fits need their window table to leave out flagged targets; give windows, or "
                              "include_flagged=True")
-        flagged = excluded_targets(windows)
+        flagged = excluded_targets(windows, exclude_moving_stars=exclude_moving_stars)
         listed = set(read_windows(windows)["name"])
         excluded = {n: flagged.get(n, "not_in_window_table") for n in supernovae if n in flagged or n not in listed}
     for name in dict.fromkeys(map(str, names or [])):
@@ -428,19 +460,162 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
 
     fluxes = [] if keys_only else ["FLUXCAL", "FLUXCALERR"]
     fluxes += SOURCE_COLUMNS if source_terms else []
+    chrom_cols = ["AIRMASS", "FWHM"] if (psf_chromatic and not keys_only) else []
     columns = ["SNID", "band", "EXPNUM", "CCDNUM", "det", "MJD", "NIGHT", "kind", *fluxes]
     if parts:
         epochs = pd.concat(parts, ignore_index=True).rename(columns={"DETPOS": "det"})
     else:
-        epochs = pd.DataFrame(columns=["SNID", "band", "EXPNUM", "CCDNUM", "det", "MJD", "reason", *fluxes])
+        epochs = pd.DataFrame(columns=["SNID", "band", "EXPNUM", "CCDNUM", "det", "MJD", "reason", *fluxes, *chrom_cols])
     epochs["NIGHT"] = night_of(epochs["MJD"])
     epochs["kind"] = "single"
-    table = epochs.loc[(epochs["reason"] == "kept") & ~epochs["SNID"].isin(list(excluded)), columns]
-    table = table.reset_index(drop=True)
+    kept_mask = (epochs["reason"] == "kept") & ~epochs["SNID"].isin(list(excluded))
+    chrom_stats = None
+    if psf_chromatic and not keys_only:
+        table_work = epochs.loc[kept_mask, [*columns, *chrom_cols]].reset_index(drop=True)
+        table, covariances, chrom_stats = _apply_psf_chromatic(table_work, covariances, columns)
+    else:
+        table = epochs.loc[kept_mask, columns].reset_index(drop=True)
     summary_columns = ["SNID", "band", "kind", "status", "message", "n_epochs", "n_kept", *DROP_REASONS]
     summary = pd.DataFrame(summary, columns=summary_columns)
     summary["excluded"] = summary["SNID"].map(excluded).fillna("")
-    return FitCollection(table, summary, covariances, epochs, digests, excluded)
+    return FitCollection(table, summary, covariances, epochs, digests, excluded, chrom_stats)
+
+
+def _compute_psf_chromatic_correction(table, flux_col, err_col, label="smp"):
+    """Evaluate star-calibrated chromatic PSF-shape correction (`PSFCOL2_20261214_REDO_AP5_FE`) and epoch counts.
+
+    Provenance & caveats:
+        Coefficients in `decam_cosmology.calibration.chromatic.PSF_CHROM_COEFFS` (`PSFCOL2_20261214_REDO_AP5_FE`) were
+        fitted in `DECAM_FOLLOWUP_COSMOLOGY/scripts/psf_colour_refit.py` (`config/psf_colour_coeffs_20261214.json`,
+        commit `3365efe2`) on `apstars.parquet` (`387,378` isolated, unsaturated, unflagged FGCM calibration stars with
+        `17 <= mag_std < 20.5` and `0.2 < g - i < 3.2` across the 70% training exposure split; zero supernova data used)
+        to forced-PSF minus 5-FWHM aperture residuals `D = 2500 * log10(fap5 / flux)`. Caveats documented in
+        `RESULTS_batch1_redo_localbkg_2026-12-14.md` Sec. C: (1) on the 30% held-out exposure split, the model reduces
+        the g-band PSF-minus-aperture slope (`-8.1..-15.9 -> -0.7..-5.6 mmag/mag`) without meeting the strict
+        `|slope| <= 0.3 mmag/mag` per-cell target; (2) the lookup is star-keyed on broadband `g - i` (smooth stellar
+        SEDs vs broad SN Ia spectral features) and leaves epochs without `S/N >= 5` `g` and `i` within 5 days
+        uncorrected (`dm = 0`), with exact partition counts recorded in `stats`. Blue peak SNe Ia (`g - i < 0.2`) are
+        clamped to the stellar calibration boundary `[0.2, 3.2]` rather than dropped.
+    """
+    from decam_cosmology.calibration.chromatic import (
+        PSF_CHROM_COEFFS,
+        PSF_CHROM_FLAG_LOW_SNR,
+        PSF_CHROM_FLAG_NO_COLOUR,
+        estimate_own_gi_colour,
+        psf_shape_chromatic_mmag,
+    )
+
+    n_total = len(table)
+    if n_total == 0:
+        empty = np.zeros(0, dtype=float)
+        stats = {"model_id": str(PSF_CHROM_COEFFS["version"]), "n_chrom_total": 0, "n_chrom_corrected": 0,
+                 "n_chrom_unclamped": 0, "n_chrom_clamped_blue": 0, "n_chrom_clamped_other": 0,
+                 "n_chrom_low_snr": 0, "n_chrom_no_colour": 0, "n_chrom_bad_input": 0}
+        return empty, empty, stats
+
+    work = table.assign(FLUX_OURS_BASESUB=table[flux_col], FLUXERR_OURS_BASESUB=table[err_col])
+    gi, gie, _, flag = estimate_own_gi_colour(
+        work, flux_col="FLUX_OURS_BASESUB", err_col="FLUXERR_OURS_BASESUB",
+        object_col="SNID", band_col="band", mjd_col="MJD",
+    )
+    gi_lo, gi_hi = (float(x) for x in PSF_CHROM_COEFFS["gi_range"])
+    tz_lo, tz_hi = (float(x) for x in PSF_CHROM_COEFFS["tanz_range"])
+    fw_lo, fw_hi = (float(x) for x in PSF_CHROM_COEFFS["fwhm_as_range"])
+    pixscale = float(PSF_CHROM_COEFFS["pixscale"])
+    known_bands = set(PSF_CHROM_COEFFS["bands"])
+
+    am = table["AIRMASS"].to_numpy(float)
+    fw_as = table["FWHM"].to_numpy(float) * pixscale
+    bands_arr = table["band"].astype(str).str.strip().to_numpy()
+    known_band = np.isin(bands_arr, list(known_bands))
+
+    no_colour = (flag & PSF_CHROM_FLAG_NO_COLOUR) != 0
+    low_snr = (~no_colour) & ((flag & PSF_CHROM_FLAG_LOW_SNR) != 0)
+    has_colour = (~no_colour) & (~low_snr)
+    valid = has_colour & np.isfinite(gi) & np.isfinite(am) & (am >= 1.0) & np.isfinite(fw_as) & known_band
+    bad_input = has_colour & (~valid)
+
+    with np.errstate(invalid="ignore"):
+        tanz = np.where(np.isfinite(am) & (am >= 1.0), np.sqrt(np.maximum(am * am - 1.0, 0.0)), np.nan)
+    clamped_blue = valid & (gi < gi_lo)
+    clamped_other = valid & ((gi > gi_hi) | (tanz < tz_lo) | (tanz > tz_hi) | (fw_as < fw_lo) | (fw_as > fw_hi))
+
+    gi_clamped = np.clip(gi, gi_lo, gi_hi)
+    am_clamped = np.clip(am, max(1.0, float(np.hypot(1.0, tz_lo))), float(np.hypot(1.0, tz_hi)))
+    fw_clamped = np.clip(fw_as, fw_lo, fw_hi)
+
+    dm = np.zeros(n_total, dtype=float)
+    dm_err = np.zeros(n_total, dtype=float)
+    for band in pd.unique(bands_arr):
+        sel = (bands_arr == band) & valid
+        if not sel.any():
+            continue
+        v_mmag, e_mmag = psf_shape_chromatic_mmag(
+            str(band), gi_clamped[sel], am_clamped[sel], fwhm_arcsec=fw_clamped[sel],
+            g_minus_i_err=np.nan_to_num(gie[sel], nan=0.0), enforce_range=False,
+        )
+        dm[sel] = np.nan_to_num(np.asarray(v_mmag, float) / 1000.0, nan=0.0)
+        dm_err[sel] = np.nan_to_num(np.asarray(e_mmag, float) / 1000.0, nan=0.0)
+
+    stats = {
+        "model_id": str(PSF_CHROM_COEFFS["version"]),
+        "n_chrom_total": int(n_total),
+        "n_chrom_corrected": int(valid.sum()),
+        "n_chrom_unclamped": int((valid & ~clamped_blue & ~clamped_other).sum()),
+        "n_chrom_clamped_blue": int(clamped_blue.sum()),
+        "n_chrom_clamped_other": int(clamped_other.sum()),
+        "n_chrom_low_snr": int(low_snr.sum()),
+        "n_chrom_no_colour": int(no_colour.sum()),
+        "n_chrom_bad_input": int(bad_input.sum()),
+    }
+    SNLogger.info(
+        f"psf_chromatic ({label}, {stats['model_id']}): total={stats['n_chrom_total']} "
+        f"corrected={stats['n_chrom_corrected']} (unclamped={stats['n_chrom_unclamped']}, "
+        f"clamped_blue={stats['n_chrom_clamped_blue']}, clamped_other={stats['n_chrom_clamped_other']}) "
+        f"uncorrected_low_snr={stats['n_chrom_low_snr']} uncorrected_no_colour={stats['n_chrom_no_colour']} "
+        f"bad_input={stats['n_chrom_bad_input']}"
+    )
+    return dm, dm_err, stats
+
+
+def _apply_table_psf_chromatic(table, flux_col="FLUXCAL", err_col="FLUXCALERR", label="sfft"):
+    """Apply `_compute_psf_chromatic_correction` to `(flux_col, err_col)` of a method DataFrame."""
+    dm, dm_err, stats = _compute_psf_chromatic_correction(table, flux_col, err_col, label=label)
+    scale = 10.0 ** (0.4 * dm)
+    flux_corr = table[flux_col].to_numpy(float) * scale
+    err_corr = np.hypot(table[err_col].to_numpy(float) * scale,
+                        (0.4 * np.log(10.0)) * np.abs(flux_corr) * dm_err)
+    out = table.copy()
+    out[flux_col] = flux_corr
+    out[err_col] = err_corr
+    return out, stats
+
+
+def _apply_psf_chromatic(table, covariances, keep_columns):
+    """Apply star-calibrated chromatic PSF-shape correction from campari's own observed g-i light-curve colours."""
+    dm, dm_err, stats = _compute_psf_chromatic_correction(table, "FLUXCAL", "FLUXCALERR", label="smp")
+    scale = 10.0 ** (0.4 * dm)
+    flux_corr = table["FLUXCAL"].to_numpy(float) * scale
+    err_corr = np.hypot(table["FLUXCALERR"].to_numpy(float) * scale,
+                        (0.4 * np.log(10.0)) * np.abs(flux_corr) * dm_err)
+    updated_cov = dict(covariances)
+    if updated_cov:
+        scaled = table.assign(_scale=scale)
+        for (snid, band), grp in scaled.groupby(["SNID", "band"], sort=False):
+            entry = updated_cov.get((snid, band))
+            if entry is None:
+                continue
+            mat, expnum, ccdnum = entry
+            s_map = {(int(e), int(c)): float(s) for e, c, s in zip(grp["EXPNUM"], grp["CCDNUM"], grp["_scale"])}
+            vec = np.array([s_map.get((int(e), int(c)), 1.0) for e, c in zip(expnum, ccdnum)], dtype=float)
+            updated_cov[snid, band] = (mat * np.outer(vec, vec), expnum, ccdnum)
+    out = table.copy()
+    out["FLUXCAL"] = flux_corr
+    out["FLUXCALERR"] = err_corr
+    if "SRC_PER_FLUX" in out:
+        out["FLUXERR_SRC"] = out["FLUXERR_SRC"].to_numpy(float) * scale
+        out["SRC_PER_FLUX"] = out["SRC_PER_FLUX"].to_numpy(float) * scale
+    return out[keep_columns].reset_index(drop=True), updated_cov, stats
 
 
 def _source_per_flux(frame):
@@ -870,7 +1045,7 @@ def score_colours(bench, methods, thresholds=THRESHOLDS, fields=None, n_boot=N_B
     return pd.DataFrame(out)
 
 
-def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None, keys_only=False):
+def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None, keys_only=False, psf_chromatic=False):
     """Load the baselined, de-duplicated DEBASS SFFT light curves.
 
     Parameters
@@ -881,6 +1056,9 @@ def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None, keys_only=False):
         Export points table, overriding the one selected by ``ladder``.
     keys_only : bool
         Read no flux or error column (no FLUXCAL/FLUXCALERR in the result), for coverage checks.
+    psf_chromatic : bool
+        Include ``AIRMASS`` and ``FWHM`` (when ``not keys_only``) so ``_run_debass`` can apply the identical clamped
+        PSF-shape chromatic correction symmetrically to SFFT after filtering to the comparison target set.
 
     Returns
     -------
@@ -898,6 +1076,12 @@ def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None, keys_only=False):
     ]  # fmt: skip
     if keys_only:
         columns = [c for c in columns if not c.startswith(("FLUX", "E_OURS"))]
+    elif psf_chromatic:
+        schema = set(pq.read_schema(assert_blind_path(points)).names)
+        missing_chrom = {"AIRMASS", "FWHM"} - schema
+        if missing_chrom:
+            raise ValueError(f"{points} lacks {sorted(missing_chrom)} required for psf_chromatic=True")
+        columns += ["AIRMASS", "FWHM"]
     assert_blind_columns(columns)
     frame = pq.read_table(assert_blind_path(points), columns=columns).to_pandas()
     counts = {"export": (len(frame), frame["REQ"].nunique())}
@@ -911,7 +1095,8 @@ def load_debass_sfft(ladder="des-dr11-dr10-ps1", points=None, keys_only=False):
     frame["SNID"] = frame["SNID"].astype(str).str.strip()
     frame["NIGHT"] = night_of(frame["MJD"])
     keep = ["SNID", "REQ", "band", "MJD", "NIGHT", "kind", "det", "dir", "FLUXCAL", "FLUXCALERR"]
-    frame = frame[keep[:-2] if keys_only else keep].reset_index(drop=True)
+    extra = ["AIRMASS", "FWHM"] if (psf_chromatic and not keys_only) else []
+    frame = frame[(keep[:-2] if keys_only else keep) + extra].reset_index(drop=True)
     frame.attrs["counts"] = counts
     return frame
 
@@ -1235,9 +1420,11 @@ def _run_des(args, record):
     fits = collect_fits(args.fits, names=sorted(set(names_of["SNID"])), keys_only=args.dry_run,
                         allow_mixed_config=args.allow_mixed_config, windows=args.windows,
                         include_flagged=args.include_flagged, total_covariance=args.total_covariance,
-                        source_terms=args.common_source_flux)
+                        source_terms=args.common_source_flux, exclude_moving_stars=args.exclude_moving_stars,
+                        psf_chromatic=args.psf_chromatic)
     # flagged supernovae of the benchmark, fitted or not
-    flagged = {} if args.include_flagged else excluded_targets(args.windows)
+    flagged = ({} if args.include_flagged
+               else excluded_targets(args.windows, exclude_moving_stars=args.exclude_moving_stars))
     flagged = {n: r for n, r in flagged.items() if n in set(names_of["SNID"])} | fits.excluded
     record["config_digests"] = list(fits.digests)
     lines = [f"DES {'DRY RUN (no fluxes read)' if args.dry_run else 'scores'}; fits: {' '.join(args.fits)}",
@@ -1265,7 +1452,11 @@ def _run_des(args, record):
     if args.dry_run:
         return tables, lines
 
-    bench = load_benchmark(args.benchmark, args.cids)
+    bench = load_benchmark(args.benchmark, args.cids, psf_chromatic=args.psf_chromatic)
+    if args.psf_chromatic:
+        chrom_info = {"smp": fits.chrom_stats, "sfft": bench.attrs.get("chrom_stats")}
+        record["psf_chromatic_stats"] = chrom_info
+        lines.append(f"\npsf_chromatic epoch counts: {chrom_info}")
     methods = {"smp": fits, "sfft": SFFT}
     common = args.common_source_flux
     scores, differences = score_methods(bench, methods, fields=args.fields, n_boot=args.n_boot, common_flux=common,
@@ -1281,11 +1472,13 @@ def _run_des(args, record):
 
 
 def _run_debass(args, record):
-    sfft = load_debass_sfft(args.ladder, points=args.points, keys_only=args.dry_run)
+    sfft = load_debass_sfft(args.ladder, points=args.points, keys_only=args.dry_run,
+                            psf_chromatic=args.psf_chromatic)
     fits = collect_fits(args.fits, names=sorted(set(sfft["SNID"])), keys_only=args.dry_run,
                         allow_mixed_config=args.allow_mixed_config, windows=args.windows,
                         include_flagged=args.include_flagged, total_covariance=args.total_covariance,
-                        source_terms=args.common_source_flux)
+                        source_terms=args.common_source_flux, exclude_moving_stars=args.exclude_moving_stars,
+                        psf_chromatic=args.psf_chromatic)
     record.update(config_digests=list(fits.digests), ladder=args.ladder, sfft_counts=sfft.attrs.get("counts"))
     fitted = set(fits.summary.loc[fits.summary["status"] != "missing", "SNID"])
     everything = sfft[sfft["SNID"].isin(fitted)].reset_index(drop=True)
@@ -1310,6 +1503,13 @@ def _run_debass(args, record):
         lines += ["\nrows by band, with the exclusion:", _show(tables["coverage_band"]),
                   "rows in both without the exclusion:", _show(tables["coverage_without_exclusion_band"])]
         return tables, lines
+    if args.psf_chromatic:
+        reference, sfft_stats = _apply_table_psf_chromatic(reference, flux_col="FLUXCAL", err_col="FLUXCALERR",
+                                                           label="sfft")
+        reference = reference.drop(columns=["AIRMASS", "FWHM"])
+        chrom_info = {"smp": fits.chrom_stats, "sfft": sfft_stats}
+        record["psf_chromatic_stats"] = chrom_info
+        lines.append(f"\npsf_chromatic epoch counts: {chrom_info}")
     for selection in ("loo", "mean"):
         scores, completeness = score_pair(fits, reference, selection=selection, n_boot=args.n_boot,
                                           common_flux=args.common_source_flux)
@@ -1340,6 +1540,10 @@ def main(argv=None):
                          help="combine a night's exposures with flux_cov_total, with the errors that they share")
         sub.add_argument("--common-source-flux", action="store_true",
                          help="evaluate the source noise of a night's exposures at the night's mean flux")
+        sub.add_argument("--exclude-moving-stars", action="store_true",
+                         help="also exclude targets flagged with mstar_pm_flag in the window table")
+        sub.add_argument("--psf-chromatic", action="store_true",
+                         help="apply star-calibrated chromatic PSF-shape correction from campari's own g-i")
     des.add_argument("--extra-stats", action="store_true",
                      help="add slope_loo and the weighted and capped flux-scale slopes with their errors")
     des.add_argument("--fields", nargs="+", help="DES fields, e.g. S1 C3")
@@ -1358,7 +1562,8 @@ def main(argv=None):
     record = {"command": args.command, "dry_run": args.dry_run, "frozen_tag": tag or None, "fits": args.fits,
               "windows": args.windows, "include_flagged": args.include_flagged, "n_boot": args.n_boot,
               "argv": list(sys.argv[1:] if argv is None else argv), "total_covariance": args.total_covariance,
-              "common_source_flux": args.common_source_flux}
+              "common_source_flux": args.common_source_flux, "exclude_moving_stars": args.exclude_moving_stars,
+              "psf_chromatic": args.psf_chromatic}
     tables, lines = (_run_des if args.command == "des" else _run_debass)(args, record)
     lines.insert(1, f"settings frozen tag: {tag or 'none (dry run)'}")
     _write(args.out, tables, lines, record)

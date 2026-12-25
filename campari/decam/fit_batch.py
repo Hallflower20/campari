@@ -195,8 +195,10 @@ def _claim_directory(out_dir, settings, digest):
         tmp.unlink()
 
 
-# An input position this far from the bundle's own is refused: the stamps were cut around the latter.
-MAX_INPUT_SHIFT_PX = 4.0
+# An input position this far from the bundle's own is refused: the stamps (65 x 65 px) were cut around the latter,
+# leaving 16 px of margin around a 33 x 33 px cutout. 6.5 px (1.71 arcsec) covers genuine >1 arcsec DES trigger
+# coordinate offsets (e.g. 1323831 at 5.02 px, 1818019 at 5.97 px) with 9.5 px of stamp margin to spare.
+MAX_INPUT_SHIFT_PX = 6.5
 
 
 def read_positions(table):

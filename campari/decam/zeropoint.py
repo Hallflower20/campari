@@ -294,3 +294,28 @@ def solve_zeropoint(phot_path, band, config, refs_by_survey=None, cache=None):
     except CalibrationUnavailable as exc:
         raise ZeropointFailed(str(exc)) from exc
     return CCDZeropoint(cards, stars)
+
+
+def gaia_zeropoint_offset(stars, error_floor=0.01):
+    """Diagnostic difference `zp_all - zp_gaia` (mag) on a `CCDZeropoint.stars` / `zpstars` table.
+
+    Non-Gaia (`pos_source != "GAIA"`) standards lack proper-motion propagation and have larger coordinate errors,
+    pulling forced-position zeropoints slightly fainter (~0.4-0.6 mmag). Returns `(delta_mag, n_all, n_gaia)`, or
+    `(nan, n_all, n_gaia)` when either set is empty.
+    """
+    if stars.empty or "pos_source" not in stars.columns:
+        return np.nan, 0, 0
+    keep = stars["below_snr_cap"].to_numpy(bool) & np.isfinite(stars["residual"].to_numpy(float))
+    sub = stars.loc[keep]
+    if sub.empty:
+        return np.nan, 0, 0
+    var = sub["inst_err"].to_numpy(float) ** 2 + sub["ref_err"].to_numpy(float) ** 2 + float(error_floor) ** 2
+    w = np.where(np.isfinite(var) & (var > 0), 1.0 / var, 0.0)
+    res = sub["residual"].to_numpy(float)
+    gaia = (sub["pos_source"].astype(str) == "GAIA").to_numpy()
+    n_all, n_gaia = int((w > 0).sum()), int((w[gaia] > 0).sum())
+    if n_all == 0 or n_gaia == 0:
+        return np.nan, n_all, n_gaia
+    mean_all = float(np.sum(w * res) / np.sum(w))
+    mean_gaia = float(np.sum(w[gaia] * res[gaia]) / np.sum(w[gaia]))
+    return mean_all - mean_gaia, n_all, n_gaia

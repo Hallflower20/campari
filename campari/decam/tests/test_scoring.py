@@ -606,3 +606,52 @@ def test_capped_flux_scale_resists_a_grossly_wrong_faint_supernova():
     row = scoring.score_methods(bench, {"m": ("M", "EM")}, thresholds=(5,), bands=("g",), n_boot=50,
                                 extra_stats=True)[0].iloc[0]  # fmt: skip
     assert row["iv_w_mmag"] > 100 and abs(row["iv_cap_mmag"]) < 30
+
+
+def test_exclude_moving_stars_and_psf_chromatic(tmp_path):
+    assert "des-5yr-harmonized-20261219" in str(scoring.DEFAULT_BENCHMARK)
+    fits = tmp_path / "fits"
+    # SN 11 has one high-S/N blue pair (g-i = 0.0 -> clamped_blue), one low-S/N g epoch (MJD 59020),
+    # and one isolated r epoch far from g/i (MJD 59050 -> no_colour).
+    epochs_g = [{"mjd": 59000.2, "expnum": 1, "flux": 100.0, "err": 2.0},
+                {"mjd": 59020.2, "expnum": 3, "flux": 4.0, "err": 2.0}]
+    epochs_i = [{"mjd": 59000.21, "expnum": 2, "flux": 100.0, "err": 2.0},
+                {"mjd": 59020.21, "expnum": 4, "flux": 100.0, "err": 2.0}]
+    epochs_r = [{"mjd": 59050.2, "expnum": 5, "flux": 50.0, "err": 2.0}]
+    for sn in ("10", "11"):
+        write_fit(fits, sn, "g", epochs_g)
+        write_fit(fits, sn, "i", epochs_i)
+        write_fit(fits, sn, "r", epochs_r)
+        for band in ("g", "i", "r"):
+            p = fits / f"{sn}_{band}.parquet"
+            df = pd.read_parquet(p).assign(AIRMASS=1.4, FWHM=4.2)
+            df.to_parquet(p, index=False)
+    win = pd.DataFrame([
+        {"name": "10", "kind": "sn", "mjd_start": 58900.0, "mjd_end": 59100.0, "source": "pipeline",
+         "has_pipeline_window": True, "coherent_dark_light": False, "dark_light_flag": False, "mstar_pm_flag": True},
+        {"name": "11", "kind": "sn", "mjd_start": 58900.0, "mjd_end": 59100.0, "source": "pipeline",
+         "has_pipeline_window": True, "coherent_dark_light": False, "dark_light_flag": False, "mstar_pm_flag": False},
+    ])
+    raw = scoring.collect_fits(fits, windows=win)
+    assert set(raw.table["SNID"]) == {"10", "11"} and raw.chrom_stats is None
+    filt = scoring.collect_fits(fits, windows=win, exclude_moving_stars=True, psf_chromatic=True)
+    assert set(filt.table["SNID"]) == {"11"} and filt.excluded == {"10": "mstar_pm_flag"}
+    st = filt.chrom_stats
+    assert st["n_chrom_total"] == 5
+    assert st["n_chrom_corrected"] == 2 and st["n_chrom_clamped_blue"] == 2 and st["n_chrom_unclamped"] == 0
+    assert st["n_chrom_low_snr"] == 2 and st["n_chrom_no_colour"] == 1 and st["n_chrom_bad_input"] == 0
+    # Blue g-i = 0.0 source at airmass 1.4 in g gets brightened (> 100.0), while low-S/N & no-colour stay untouched.
+    g_rows = filt.table.loc[filt.table["band"] == "g"].sort_values("MJD")
+    assert float(g_rows.iloc[0]["FLUXCAL"]) > 100.2
+    assert float(g_rows.iloc[1]["FLUXCAL"]) == pytest.approx(4.0)
+    assert float(filt.table.loc[filt.table["band"] == "r", "FLUXCAL"].iloc[0]) == pytest.approx(50.0)
+    # Symmetric SFFT helper applies the exact same clamped correction.
+    sfft_df = filt.table[["SNID", "band", "MJD", "FLUXCAL", "FLUXCALERR"]].copy()
+    sfft_df["FLUXCAL"] = [100.0, 4.0, 100.0, 100.0, 50.0]
+    sfft_df["FLUXCALERR"] = 2.0
+    sfft_df = sfft_df.assign(AIRMASS=1.4, FWHM=4.2)
+    sfft_corr, sfft_st = scoring._apply_table_psf_chromatic(sfft_df)
+    assert sfft_st == st
+    assert float(sfft_corr.loc[sfft_corr["band"] == "g"].sort_values("MJD").iloc[0]["FLUXCAL"]) == pytest.approx(
+        float(g_rows.iloc[0]["FLUXCAL"])
+    )

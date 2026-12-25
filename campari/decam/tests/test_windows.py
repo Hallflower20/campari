@@ -243,3 +243,29 @@ def test_coherent_light_ignores_window_epochs(products):
     points = bright_nights(1, [56502.0, 56510.0, 56529.0])
     assert windows.dark_light(points, [(56500.0, 56520.0)])["coherent_dark_light"] is False
     assert windows.dark_light(None, [(56500.0, 56520.0)])["coherent_light_range"] == "-"
+
+
+def test_deterministic_default_paths():
+    assert "des-5yr-harmonized-20261219" in str(windows.DEFAULT_LIGHT_WINDOWS)
+
+
+def test_gaia_pm_attachment(products, monkeypatch):
+    import decam_cosmology.calibration.moving_stars as ms
+
+    def fake_query(df, **kwargs):
+        n = len(df)
+        flag = np.arange(n) == 0
+        return pd.DataFrame({
+            "MSTAR_PM_FLAG": flag,
+            "MSTAR_PM_SEP_ARCSEC": np.where(flag, 0.95, np.nan),
+            "MSTAR_PM_MASYR": np.where(flag, 82.4, np.nan),
+            "MSTAR_PM_GMAG": np.where(flag, 19.5, np.nan),
+        })
+
+    monkeypatch.setattr(ms, "query_gaia_pm_targets", fake_query)
+    with pytest.raises(ValueError, match="ra"):
+        windows.make_windows(TARGETS, **products, gaia_pm=True)
+    with_coords = TARGETS.assign(ra=52.5, dec=-28.1)
+    out = windows.make_windows(with_coords, **products, gaia_pm=True)
+    assert out["mstar_pm_flag"].tolist() == [True, False, False, False, False, False]
+    assert out.loc[0, "mstar_pm_sep_arcsec"] == pytest.approx(0.95)

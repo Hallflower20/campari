@@ -321,7 +321,10 @@ def calibrate_pixels(image, stem, ext, detpos, work, config, recipe):
     raw_dir.mkdir(parents=True)
     sky_dir.mkdir()
     load_pysex(config.paths.sfft_root)      # sky_subtract imports it
-    ps.crack_ccd(image, raw_dir, stem, ext, config=config)
+    try:
+        ps.crack_ccd(image, raw_dir, stem, ext, config=config)
+    except pm.MaskCodesUnreliable as exc:   # brighter-fatter DQ translation refuses unknown mask versions
+        raise CCDRefused("no_mask", str(exc)) from exc
     cracked = raw_dir / f"{stem}.{detpos}.fits"
     with fits.open(cracked, memmap=False) as hdul:
         raw_header = hdul[0].header.copy()
