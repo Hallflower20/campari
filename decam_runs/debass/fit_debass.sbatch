@@ -11,7 +11,12 @@
 # Fit the DEBASS bundles. Without further settings only stars, blanks and fakes: supernovae are fitted once the gates
 # have passed, with DEBASS_FIT_ALL=1. Submit again to resume. SLICE=i/n (run_interactive_nodes.sh) splits the targets.
 # Expected about 1 node-hour: 13 s per fake or blank position for four bands with rejection and joint position.
-source /global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/debass/run_env.sh || exit 2
+_script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+if [ -z "${REPO:-}" ]; then
+    if [ -f "$_script_dir/../../decam_runs/run_staging.py" ]; then REPO=$(cd "$_script_dir/../.." && pwd -P)
+    else REPO=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari; fi
+fi
+source "$REPO/decam_runs/debass/run_env.sh" || exit 2
 if [ "${DEBASS_FIT_ALL:-0}" != 1 ]; then FIT_NAME_REGEX=${FIT_NAME_REGEX:-'^(FAKE_|BLANK_|STAR_)'}; fi
 # See fit_config.yaml for the reasons. Rejection is switched on there.
 FIT_EXTRA_ARGS=${FIT_EXTRA_ARGS:---fit-position joint --min-epochs 5 --min-anchor-epochs 2}

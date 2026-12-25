@@ -4,10 +4,14 @@
 # Snapshot of the campari package (decam_runs/make_snapshot.sh). It must know every key of recipe.yaml, and all steps of
 # one run must use snapshots that give the same recipe id.
 CAMPARI_SNAPSHOT_NAME=${DEBASS_SNAPSHOT:-campari-4c998c44}
-DEBASS=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/debass
-PILOT_SCRIPTS=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/pilot_s1_c3
+DEBASS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+REPO=${REPO:-$(cd "$DEBASS/../.." && pwd -P)}
+PILOT_SCRIPTS=$REPO/decam_runs/pilot_s1_c3
 source "$PILOT_SCRIPTS/stage_env.sh"
 unset PILOT EXPECTED_RECIPE OUT_DIR LOG_DIR            # the pilot's own; nothing below may fall back on them
+# Keep DEBASS pinned to the decam_cosmology snapshot that produced RECIPE_ID (SMPSTAGE1_ac9fdaf83d3c).
+PACKAGE_SNAPSHOT=$E/pkg_snapshots/${DEBASS_DECAM_COSMOLOGY_SNAPSHOT:-decam_cosmology-1ba6e3768d18}
+export PYTHONPATH=$CAMPARI_SNAPSHOT:$PACKAGE_SNAPSHOT
 PYTHON=("$E/bin/python" -s -P)
 
 RUN=${DEBASS_RUN:-/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/debass}
@@ -35,6 +39,7 @@ unpack_exposures() {
 expected_recipe() {
     [ -s "$RECIPE" ] || { echo "no recipe $RECIPE" >&2; return 2; }
     [ -d "$CAMPARI_SNAPSHOT/campari" ] || { echo "no snapshot $CAMPARI_SNAPSHOT" >&2; return 2; }
+    [ -d "$PACKAGE_SNAPSHOT/decam_cosmology" ] || { echo "no snapshot $PACKAGE_SNAPSHOT" >&2; return 2; }
     EXPECTED_RECIPE=$(cd /tmp && "${PYTHON[@]}" -c 'import sys
 from campari.decam.staging import Recipe
 print(Recipe.from_yaml(sys.argv[1]).id)' "$RECIPE") || { echo "$RECIPE does not load" >&2; return 2; }
@@ -49,6 +54,7 @@ print(Recipe.from_yaml(sys.argv[1]).id)' "$RECIPE") || { echo "$RECIPE does not 
 start_report() {
     echo "node $(hostname)  job ${SLURM_JOB_ID:-none}  area $AREA  start $(date -Is)"
     [ -d "$CAMPARI_SNAPSHOT/campari" ] || { echo "no snapshot $CAMPARI_SNAPSHOT" >&2; return 2; }
+    [ -d "$PACKAGE_SNAPSHOT/decam_cosmology" ] || { echo "no snapshot $PACKAGE_SNAPSHOT" >&2; return 2; }
     (cd /tmp && "${PYTHON[@]}" -c 'import campari, decam_cosmology
 print("campari", campari.__file__); print("decam_cosmology", decam_cosmology.__file__)')
 }

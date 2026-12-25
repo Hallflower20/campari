@@ -4,11 +4,12 @@
 #     DES5YR_FIELD   C1 C2 E1 E2 S2 X1 X2 (shallow) or X3 (deep); required. S1 and C3 are the pilot's.
 #     run area       /pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/des5yr/<field>/     lists: <field>/ next to this file
 #
-# The staging recipe is the default one and stage_env.sh's EXPECTED_RECIPE (SMPSTAGE1_d48cada92778) is kept: the
+# The staging recipe is the default one and stage_env.sh's EXPECTED_RECIPE (SMPSTAGE1_b50c6f9e8471) is kept: the
 # driver refuses to start under any other id.
-CAMPARI_SNAPSHOT_NAME=${DES5YR_SNAPSHOT:-campari-46a4fdad}
-DES5YR=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/des5yr
-PILOT_SCRIPTS=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari/decam_runs/pilot_s1_c3
+CAMPARI_SNAPSHOT_NAME=${DES5YR_SNAPSHOT:-campari-2a7110e0}
+DES5YR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+REPO=${REPO:-$(cd "$DES5YR/../.." && pwd -P)}
+PILOT_SCRIPTS=$REPO/decam_runs/pilot_s1_c3
 case "${DES5YR_FIELD:-}" in
     C1|C2|E1|E2|S2|X1|X2) DEPTH=shallow ;;
     X3) DEPTH=deep ;;
@@ -21,11 +22,13 @@ PYTHON=("$E/bin/python" -s -P)
 LISTS=$DES5YR/$DES5YR_FIELD
 RUN=/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/des5yr/$DES5YR_FIELD
 AREA=des5yr_$DES5YR_FIELD BASE=$RUN
-SHARDS=$RUN/shards INDEX=$RUN/index.npz BUNDLES=$RUN/bundles FITS=$RUN/fits LOGS=$RUN/logs
+SHARDS=$RUN/shards INDEX=$RUN/index.npz BUNDLES=$RUN/bundles LOGS=$RUN/logs
+FITS=${DES5YR_FITS:-$RUN/${FITS_NAME:-fits_freeze3}}
+GATES=${DES5YR_GATES:-$RUN/${GATES_NAME:-gates_freeze3}}
 TRUTH=$RUN/faketruth.parquet
 TARGETS=$LISTS/targets_all.csv
 TARGET_LISTS=("$TARGETS")
-WINDOW_TABLES=("$LISTS/windows_real.csv" "$LISTS/fakes/windows_fake.csv")
+WINDOW_TABLES=("${DES5YR_WINDOWS_REAL:-$LISTS/windows_real_freeze3.csv}" "$LISTS/fakes/windows_fake.csv")
 FAKE_PLAN=$LISTS/fakes
 for f in "$TARGETS" "${WINDOW_TABLES[@]}" "$FAKE_PLAN/fakes.parquet"; do
     [ -s "$f" ] || { echo "no list $f (build_lists.py $DES5YR_FIELD)" >&2; return 2; }

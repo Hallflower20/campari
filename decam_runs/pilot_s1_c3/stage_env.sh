@@ -10,14 +10,14 @@ E=/dvs_ro/cfs/cdirs/desicollab/users/xhall/envs/campari-decam
 export PATH=$E/bin:$PATH
 # Frozen, read-only copy of the decam_cosmology source. The staging recipe id includes a digest of that
 # package, so the whole run must import one fixed state of it; the live repository may be edited meanwhile.
-PACKAGE_SNAPSHOT=$E/pkg_snapshots/decam_cosmology-1ba6e3768d18
+PACKAGE_SNAPSHOT=$E/pkg_snapshots/decam_cosmology-3b92d2d91a69
 # Frozen copy of the campari package at one commit (git archive), so that a running job never imports a
 # half-edited file from the working tree. Each job script sets CAMPARI_SNAPSHOT_NAME before sourcing this.
 CAMPARI_SNAPSHOT=$E/pkg_snapshots/${CAMPARI_SNAPSHOT_NAME:?set CAMPARI_SNAPSHOT_NAME}
-EXPECTED_RECIPE=SMPSTAGE1_d48cada92778
+EXPECTED_RECIPE=SMPSTAGE1_b50c6f9e8471
 export PYTHONPATH=$CAMPARI_SNAPSHOT:$PACKAGE_SNAPSHOT
-REPO=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari
-PILOT=$REPO/decam_runs/pilot_s1_c3
+PILOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+REPO=${REPO:-$(cd "$PILOT/../.." && pwd -P)}
 RUN=/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/pilot_s1_c3
 
 # Pilot exposure list and directories. A script that needs another area reassigns these after sourcing (never taken from the caller).

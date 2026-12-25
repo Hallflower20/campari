@@ -10,12 +10,12 @@ E=/global/cfs/cdirs/desicollab/users/xhall/envs/campari-decam
 [ -x "/dvs_ro${E#/global}/bin/python" ] && E=/dvs_ro${E#/global}
 export PATH=$E/bin:$PATH
 CAMPARI_SNAPSHOT=$E/pkg_snapshots/${CAMPARI_SNAPSHOT_NAME:?set CAMPARI_SNAPSHOT_NAME}
-PACKAGE_SNAPSHOT=$E/pkg_snapshots/decam_cosmology-1ba6e3768d18
+PACKAGE_SNAPSHOT=$E/pkg_snapshots/decam_cosmology-3b92d2d91a69
 export PYTHONPATH=$CAMPARI_SNAPSHOT:$PACKAGE_SNAPSHOT
 PYTHON=("$E/bin/python" -s -P)
 
-REPO=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari
-PILOT=$REPO/decam_runs/pilot_s1_c3
+PILOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+REPO=${REPO:-$(cd "$PILOT/../.." && pwd -P)}
 RUN=/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/pilot_s1_c3
 case "${AREA:?set AREA}" in
     smoke) BASE=$RUN/smoke; TARGET_LISTS=("$PILOT/targets_real.csv"); EXPOSURE_LIST=$PILOT/exposures_smoke.csv
@@ -24,7 +24,7 @@ case "${AREA:?set AREA}" in
            BASE=$RUN/smoke_fakes; TARGET_LISTS=("$PILOT/targets_all.csv"); EXPOSURE_LIST=$PILOT/exposures_smoke.csv
            WINDOW_TABLES=("$PILOT/windows_real.csv" "$PILOT/fakes/windows_fake.csv") ;;
     pilot) BASE=$RUN; TARGET_LISTS=("$PILOT/v2/targets_all.csv"); EXPOSURE_LIST=$PILOT/exposures_default.csv
-           WINDOW_TABLES=("$PILOT/v2/windows_real.csv" "$PILOT/v2/fakes/windows_fake.csv") ;;
+           WINDOW_TABLES=("${PILOT_WINDOWS_REAL:-$PILOT/v2/windows_real_freeze3.csv}" "$PILOT/v2/fakes/windows_fake.csv") ;;
     *) echo "AREA must be smoke, smoke_fakes or pilot" >&2; return 2 ;;
 esac
 SHARDS=$BASE/shards
