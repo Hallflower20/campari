@@ -346,6 +346,8 @@ class BlockFit:
                 labels=("sn",) + ("sky",) * self.fit_sky,
                 start_id=self.num_dark,
             )
+        # Return temporary PSF-rendering and batch-accumulation scratch blocks before building sibling bands.
+        cp.get_default_memory_pool().free_all_blocks()
 
     def _active_refraction(self):
         """Return (is_plain, refraction_obj) describing whether _transient_columns is unpatched, Refraction, or custom."""
@@ -437,7 +439,7 @@ class BlockFit:
         return cp.pad(packed, pad_width, mode="constant", constant_values=0.0)
 
     def _release_gpu(self):
-        """Explicitly release GPU tensors and return blocks to CuPy's memory pool."""
+        """Explicitly release GPU tensors and return blocks to CuPy's memory pools."""
         cp = self._cupy
         for attr in ("_A_pad_gpu", "_d_pad_gpu", "_w_pad_gpu", "_valid_mask_gpu", "_L_anchor_gpu",
                      "_det_gather_idx_gpu", "_fixed_det_transients_gpu", "_adopted_det_transients_gpu",
@@ -446,6 +448,7 @@ class BlockFit:
                 setattr(self, attr, None)
         if cp is not None:
             cp.get_default_memory_pool().free_all_blocks()
+            cp.get_default_pinned_memory_pool().free_all_blocks()
 
     def _rows_to_keep(self, i):
         shape = self.images[i].image_shape
@@ -601,6 +604,7 @@ class BlockFit:
                     labels=("sky",) * self.fit_sky,
                     start_id=0,
                 )
+            self._cupy.get_default_memory_pool().free_all_blocks()
             return
         if self._gpu_solver_only:
             self.accumulator = self._solver_gpu.GpuSceneAccumulator(self.grid_size, regulariser=self.regulariser)

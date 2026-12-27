@@ -399,6 +399,17 @@ def _fit_group(stampset, name, bands, window, out_dir, job, read_seconds=0.0):
                              object_type="star" if is_star else "SN", fit_position=job["fit_position"] != "none",
                              timer=timer, dcr=dcr)
         finally:
+            if job.get("backend", "cpu") != "cpu":
+                import gc
+                import sys
+                gc.collect()
+                cp = sys.modules.get("cupy")
+                if cp is not None:
+                    try:
+                        cp.get_default_memory_pool().free_all_blocks()
+                        cp.get_default_pinned_memory_pool().free_all_blocks()
+                    except Exception:
+                        pass
             if sem is not None:
                 sem.release()
     # Bands in the order of the parameters of the joint fit, which leaves out those that failed.

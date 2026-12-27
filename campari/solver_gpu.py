@@ -349,7 +349,7 @@ class GpuSceneAccumulator:
         image_ids=None,
         shape_derivative_gpu=None,
         flux_widths=None,
-        epoch_chunk=256,
+        epoch_chunk=128,
     ):
         """Fold a batch of ``B`` images sharing the same ``labels`` into the normal equations.
 
@@ -859,12 +859,13 @@ def batch_times_grid_gpu(A_pad_gpu, rows_list, row_counts, full_npix, vector):
     if N == 0 or R_max == 0 or G == 0:
         return out
 
-    prod_gpu = cp.tensordot(A_pad_gpu, vec_gpu, axes=([2], [0]))
-    prod_host = cp.asnumpy(prod_gpu).astype(np.float64, copy=False)
-    for i in range(N):
-        rc = int(counts[i])
-        if rc > 0:
-            out[i, rows_list[i]] = prod_host[i, :rc]
+    for s in range(0, N, 128):
+        e = min(s + 128, N)
+        prod_host = cp.asnumpy(cp.tensordot(A_pad_gpu[s:e], vec_gpu, axes=([2], [0]))).astype(np.float64, copy=False)
+        for i in range(s, e):
+            rc = int(counts[i])
+            if rc > 0:
+                out[i, rows_list[i]] = prod_host[i - s, :rc]
     return out
 
 
@@ -881,7 +882,7 @@ def batch_evaluate_models_gpu(
     num_dark,
     solution,
     *,
-    epoch_chunk=256,
+    epoch_chunk=128,
 ):
     """Evaluate full and galaxy-only models and update ``solution.chi2_per_image`` in one GPU pass.
 

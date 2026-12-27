@@ -262,39 +262,45 @@ def fit_bands(stampset, bands, mjd_start=None, mjd_end=None, ra=None, dec=None, 
         opt = cfg.value("photometry.campari")
         rejecting = rejects.RejectSettings.from_config((opt.get("decam") or {}).get("reject"))
         prepared = {}
-        for band in bands:
-            try:
-                with timer("images"):
-                    sub, dropped, arguments = _fit_arguments(stampset, band, intervals, ra, dec, opt, object_type,
-                                                             nprocs)
-                    run = _load_run_one_object()
-                if fit_position or rejecting.enabled or dcr is not None:
-                    with timer("build"):
-                        prepared[band] = (sub, dropped, *run(**arguments, prepare_only=True,
-                                                             reweightable=rejecting.enabled))
-                else:
-                    with timer("build"):
-                        model = run(**arguments)
+        try:
+            for band in bands:
+                try:
+                    with timer("images"):
+                        sub, dropped, arguments = _fit_arguments(stampset, band, intervals, ra, dec, opt, object_type,
+                                                                 nprocs)
+                        run = _load_run_one_object()
+                    if fit_position or rejecting.enabled or dcr is not None:
+                        with timer("build"):
+                            prepared[band] = (sub, dropped, *run(**arguments, prepare_only=True,
+                                                                 reweightable=rejecting.enabled))
+                    else:
+                        with timer("build"):
+                            model = run(**arguments)
+                        with timer("table"):
+                            fits[band] = _bundle_fit(sub, dropped, model, opt)
+                except Exception as e:
+                    fits[band] = e
+            if prepared:
+                refractions = [_refraction(band, p[2], p[0], float(opt["pixel_scale"]), ra, dec, dcr)
+                               for band, p in prepared.items()] if dcr is not None else None
+                position, rejections = _settle([p[2] for p in prepared.values()], [p[0] for p in prepared.values()], opt,
+                                               fit_position, rejecting, timer, refractions)
+                for k, ((band, (sub, dropped, problem, finish)), rejection) in enumerate(zip(prepared.items(),
+                                                                                             rejections)):
+                    extra = None
+                    if position is not None and position.moved:
+                        extra = positions.flux_covariance_from_position(problem.solution, position.cov_of_band(k))
+                    with timer("models"):
+                        model = finish()
                     with timer("table"):
-                        fits[band] = _bundle_fit(sub, dropped, model, opt)
-            except Exception as e:
-                fits[band] = e
-        if prepared:
-            refractions = [_refraction(band, p[2], p[0], float(opt["pixel_scale"]), ra, dec, dcr)
-                           for band, p in prepared.items()] if dcr is not None else None
-            position, rejections = _settle([p[2] for p in prepared.values()], [p[0] for p in prepared.values()], opt,
-                                           fit_position, rejecting, timer, refractions)
-            for k, ((band, (sub, dropped, problem, finish)), rejection) in enumerate(zip(prepared.items(), rejections)):
-                extra = None
-                if position is not None and position.moved:
-                    extra = positions.flux_covariance_from_position(problem.solution, position.cov_of_band(k))
-                with timer("models"):
-                    model = finish()
-                with timer("table"):
-                    fits[band] = _bundle_fit(sub, dropped, model, opt, position, extra, rejection,
-                                             problem.initial_weights)
-                    if refractions is not None:
-                        _add_displacement(fits[band].table, problem, refractions[k], float(opt["pixel_scale"]))
+                        fits[band] = _bundle_fit(sub, dropped, model, opt, position, extra, rejection,
+                                                 problem.initial_weights)
+                        if refractions is not None:
+                            _add_displacement(fits[band].table, problem, refractions[k], float(opt["pixel_scale"]))
+        finally:
+            for p in prepared.values():
+                if getattr(p[2], "_gpu", False) or getattr(p[2], "_gpu_solver_only", False):
+                    p[2]._release_gpu()
     return {band: fits[band] for band in bands}
 
 
