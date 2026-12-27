@@ -38,10 +38,15 @@ FIT_TASK=${NODE_INDEX:-${SLURM_ARRAY_TASK_ID:-0}}
 FIT_TASKS=${SLICE:+${SLICE#*/}}; FIT_TASKS=${FIT_TASKS:-${SLURM_ARRAY_TASK_COUNT:-1}}
 FIT_NGPUS=${FIT_NGPUS:-4}
 FIT_PROCS=${FIT_PROCS:-$FIT_NGPUS}
-# Pilot includes C3 deep targets (~3,400 epochs across griz): 6 CPU workers per GPU with at most 3 active on GPU
-# simultaneously fits comfortably within 40 GB A100 VRAM (<20 GB peak) while saturating FP64 Tensor Cores.
-FIT_WORKERS=${FIT_WORKERS:-6}
-FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-3}
+# Pilot includes C3 deep targets (~3,400 epochs across griz, ~4.5 GB VRAM/target): auto-scale concurrency for 80 GB vs 40 GB A100s.
+_gpu_mem_mib=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d ' ')
+if [ "${_gpu_mem_mib:-40000}" -ge 70000 ]; then
+    FIT_WORKERS=${FIT_WORKERS:-10}
+    FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-8}
+else
+    FIT_WORKERS=${FIT_WORKERS:-6}
+    FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-3}
+fi
 FIT_BACKEND=${FIT_BACKEND:-cupy}
 USE_CUDA_MPS=${USE_CUDA_MPS:-1}
 

@@ -36,14 +36,22 @@ PYTHON=("$E/bin/python" -s -P)
 if [ "${DES5YR_FIT_SN:-0}" != 1 ]; then FIT_NAME_REGEX=${FIT_NAME_REGEX:-'^(FAKE_|BLANK_|STAR_)'}; fi
 FIT_NGPUS=${FIT_NGPUS:-4}
 FIT_PROCS=${FIT_PROCS:-$FIT_NGPUS}
-# Shallow fields overlap I/O across 8 workers/GPU (4 active); deep field X3 (~3,400 epochs) uses 6 workers/GPU (3 active)
-# so 40 GB A100 nodes stay under 20 GB VRAM even when all active slots hold joint 4-band deep targets.
+# Auto-scale per-GPU MPS worker concurrency by field depth and A100 VRAM capacity (40 GB vs 80 GB):
+# - Shallow fields (~600 epochs across griz, ~0.8 GB VRAM/target): 12 workers/GPU (10 concurrent) fits <20 GB on 40 GB A100s.
+# - Deep field X3 (~3,400 epochs across griz, ~4.5 GB VRAM/target): 10 workers/GPU (8 concurrent) on 80 GB A100s,
+#   or 6 workers/GPU (3 concurrent) on 40 GB A100s.
+_gpu_mem_mib=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d ' ')
 if [ "$DEPTH" = deep ]; then
-    FIT_WORKERS=${FIT_WORKERS:-6}
-    FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-3}
+    if [ "${_gpu_mem_mib:-40000}" -ge 70000 ]; then
+        FIT_WORKERS=${FIT_WORKERS:-10}
+        FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-8}
+    else
+        FIT_WORKERS=${FIT_WORKERS:-6}
+        FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-3}
+    fi
 else
-    FIT_WORKERS=${FIT_WORKERS:-8}
-    FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-4}
+    FIT_WORKERS=${FIT_WORKERS:-12}
+    FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-10}
 fi
 FIT_BACKEND=${FIT_BACKEND:-cupy}
 USE_CUDA_MPS=${USE_CUDA_MPS:-1}
