@@ -8,6 +8,7 @@
 if command -v module >/dev/null 2>&1; then
     module load cudatoolkit/12.4
 fi
+[ -n "${CUDA_HOME:-}" ] && export CUDA_PATH="$CUDA_HOME"
 
 FIT_NGPUS=${FIT_NGPUS:-4}
 FIT_PROCS=${FIT_PROCS:-$FIT_NGPUS}
@@ -116,7 +117,8 @@ for ((k = 0; k < FIT_PROCS; k++)); do
     [ -s "$logdir/names_$k.txt" ] || continue
     g=$((k % FIT_NGPUS))
     if [ -n "${mps_active[$g]:-}" ]; then
-        CUDA_VISIBLE_DEVICES="$g" \
+        # Inside per-GPU MPS daemon g (started with CUDA_VISIBLE_DEVICES=$g), physical GPU g is virtual device 0.
+        CUDA_VISIBLE_DEVICES=0 \
         CUDA_MPS_PIPE_DIRECTORY="${mps_root}_gpu${g}" \
         CUDA_MPS_LOG_DIRECTORY="${mps_log_root}_gpu${g}" \
         "${PYTHON[@]}" -m campari.decam.fit_batch --bundles "$BUNDLES" --windows "${WINDOW_TABLES[@]}" \

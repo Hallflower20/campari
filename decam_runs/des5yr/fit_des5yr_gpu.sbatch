@@ -14,6 +14,7 @@
 # the gates have passed. Submit again to resume.
 # Tunables: sbatch --export=ALL,DES5YR_FIELD=X3,DES5YR_FIT_SN=1,DES5YR_SNAPSHOT=..,CAMPARI_SNAPSHOT_NAME=..,FIT_WORKERS=..,FIT_GPU_MAX_CONCURRENT=..,USE_CUDA_MPS=0|1
 module load cudatoolkit/12.4
+[ -n "${CUDA_HOME:-}" ] && export CUDA_PATH="$CUDA_HOME"
 
 DES5YR_SNAPSHOT=${DES5YR_SNAPSHOT:-${CAMPARI_SNAPSHOT_NAME:-campari-81af7232}}
 _script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
