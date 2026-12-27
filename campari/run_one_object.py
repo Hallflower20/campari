@@ -192,7 +192,65 @@ class BlockFit:
         regulariser = _scene_regulariser(float(options.get("smoothness") or 0), cutout_image_list[0],
                                          kwarg_dict["ra_grid"], kwarg_dict["dec_grid"])
         self.regulariser = regulariser
-        self.accumulator = SceneAccumulator(self.grid_size, regulariser=regulariser)
+
+        config = Config.get()
+        raw_backend = config.value("photometry.campari.backend", default="cpu")
+        backend = str("cpu" if raw_backend is None else raw_backend).strip().lower()
+        if backend not in ("cpu", "cupy", "auto"):
+            raise ValueError(f"photometry.campari.backend must be 'cpu', 'cupy', or 'auto', not {raw_backend!r}.")
+        self.backend = backend
+        self._gpu = False
+        self._gpu_solver_only = False
+        self._cupy = None
+        self._psf_gpu = None
+        self._solver_gpu = None
+
+        self.offset = (0.0, 0.0)
+        self.solution = None
+        self.movable, self.reweightable = movable, reweightable
+        self._last_columns = {}
+        self._gpu_last_det = None
+        self._fixed_det_transients_gpu = None
+        self._adopted_det_transients_gpu = None
+        self._det_x0 = []
+        self._det_y0 = []
+        self._det_gather_idx_gpu = None
+        self._r_det_max = 0
+        self._L_anchor_gpu = None
+        self._transient_stamp_mode = None
+        self._transients = None
+
+        if backend != "cpu":
+            from campari import solver_gpu
+            from campari.decam import psf_gpu
+            avail = psf_gpu.is_cupy_available()
+            if backend == "cupy" and not avail:
+                raise RuntimeError("photometry.campari.backend='cupy' requested, but no CUDA GPU / CuPy runtime "
+                                   "is available")
+            if avail:
+                import cupy as cp
+                self._cupy = cp
+                self._psf_gpu = psf_gpu
+                self._solver_gpu = solver_gpu
+                galaxy_class = config.value("photometry.campari.psf.galaxy_class")
+                transient_class = config.value("photometry.campari.psf.transient_class")
+                galaxy_kwargs = _parse_psf_kwargs(config.value("photometry.campari.psf.galaxy_kwargs", default=[]))
+                transient_kwargs = _parse_psf_kwargs(config.value("photometry.campari.psf.transient_kwargs",
+                                                                     default=[]))
+                if psf_gpu.can_use_gpu_psf(cutout_image_list, galaxy_class, transient_class,
+                                           galaxy_kwargs=galaxy_kwargs, transient_kwargs=transient_kwargs,
+                                           prebuilt_psf=self.prebuilt_psf, prebuilt_sn=self.prebuilt_sn):
+                    self._gpu = True
+                    self._init_gpu_full(cutout_image_list, whole_sca_wcs_list, kwarg_dict,
+                                        galaxy_kwargs, transient_kwargs, regulariser)
+                    return
+                self._gpu_solver_only = True
+                self.accumulator = solver_gpu.GpuSceneAccumulator(self.grid_size, regulariser=regulariser)
+            else:
+                self.accumulator = SceneAccumulator(self.grid_size, regulariser=regulariser)
+        else:
+            self.accumulator = SceneAccumulator(self.grid_size, regulariser=regulariser)
+
         for i, bg_model, transient_model in _iterate_models(range(num_images), cutout_image_list, whole_sca_wcs_list,
                                                             self.kwarg_dict, nprocs):
             A, L, names = self._design(i, bg_model, transient_model)
@@ -206,12 +264,188 @@ class BlockFit:
             if cache_bytes >= 0 or keep:
                 self.cache[i] = (A, L)
 
-        self.offset = (0.0, 0.0)
-        self.solution = None
-        self.movable, self.reweightable = movable, reweightable
-        self._last_columns = {}
         if movable:
             self._transients = [self._transient_psf(i) for i in range(self.num_dark, num_images)]
+
+    def _init_gpu_full(self, cutout_image_list, whole_sca_wcs_list, kwarg_dict, galaxy_kwargs, transient_kwargs,
+                       regulariser):
+        """Build static design matrices and pack data/weights on GPU without populating self.cache."""
+        cp = self._cupy
+        psf_gpu = self._psf_gpu
+        solver_gpu = self._solver_gpu
+        num_images = len(cutout_image_list)
+        stamp_size = int(kwarg_dict["size"])
+        a_dtype = "float32" if self.reweightable else "float64"
+
+        self._A_pad_gpu, self._row_counts = psf_gpu.render_static_scene_gpu(
+            cutout_image_list, whole_sca_wcs_list,
+            kwarg_dict["ra"], kwarg_dict["dec"],
+            kwarg_dict["ra_grid"], kwarg_dict["dec_grid"],
+            stamp_size, self.rows,
+            galaxy_stamp_mode=galaxy_kwargs.get("stamp_mode"),
+            dtype=a_dtype,
+        )
+        r_max = self._A_pad_gpu.shape[1]
+        self._r_max = r_max
+        self._valid_mask_gpu = solver_gpu.make_valid_slot_mask_gpu(self._row_counts, r_max=r_max)
+        self._d_pad_gpu = solver_gpu.pack_padded_rows_gpu(self.data, self.rows, self._row_counts, dtype=np.float64,
+                                                          r_max=r_max)
+        self._w_pad_gpu = solver_gpu.pack_padded_rows_gpu(self.weights, self.rows, self._row_counts, dtype=np.float64,
+                                                          r_max=r_max)
+        self._transient_stamp_mode = transient_kwargs.get("stamp_mode")
+
+        # Precompute detection stamp integer centers without instantiating PSFExGridPSF objects.
+        for i in range(self.num_dark, num_images):
+            x, y = whole_sca_wcs_list[i].world_to_pixel(kwarg_dict["ra"], kwarg_dict["dec"])
+            self._det_x0.append(int(np.floor(x + 0.5)))
+            self._det_y0.append(int(np.floor(y + 0.5)))
+
+        if self.num_detect_images > 0:
+            det_counts = np.asarray(self._row_counts[self.num_dark:], dtype=np.int64)
+            self._r_det_max = int(det_counts.max()) if det_counts.size else 0
+            if self.reweightable and self._r_det_max > 0:
+                gather = np.zeros((self.num_detect_images, self._r_det_max), dtype=np.int32)
+                for j in range(self.num_detect_images):
+                    idx = np.flatnonzero(self.rows[self.num_dark + j])
+                    gather[j, :len(idx)] = idx
+                self._det_gather_idx_gpu = cp.asarray(gather)
+
+        self.accumulator = solver_gpu.GpuSceneAccumulator(self.grid_size, regulariser=regulariser)
+        if self.num_dark > 0:
+            if self.fit_sky:
+                self._L_anchor_gpu = cp.ones((self.num_dark, r_max, 1), dtype=cp.float64)
+            else:
+                self._L_anchor_gpu = cp.zeros((self.num_dark, r_max, 0), dtype=cp.float64)
+            self.accumulator.add_batch(
+                self._A_pad_gpu[:self.num_dark],
+                self._L_anchor_gpu,
+                self._d_pad_gpu[:self.num_dark],
+                self._w_pad_gpu[:self.num_dark],
+                self._valid_mask_gpu[:self.num_dark],
+                labels=("sky",) * self.fit_sky,
+                start_id=0,
+            )
+
+        if not self.movable and self.num_detect_images > 0:
+            step = 0.1 * float(Config.get().value("photometry.campari.pixel_scale", default=0.263))
+            transients_gpu, _ = self._render_det_transient_gpu((0.0, 0.0), step, ref=None)
+            self._fixed_det_transients_gpu = transients_gpu
+            r_det = self._r_det_max
+            trans_pad = self._pack_det_gpu(transients_gpu)
+            if self.fit_sky:
+                ones = cp.ones((self.num_detect_images, r_det, 1), dtype=cp.float64)
+                L_det_gpu = cp.concatenate([trans_pad[:, :, None], ones], axis=2)
+            else:
+                L_det_gpu = trans_pad[:, :, None]
+            self.accumulator.add_batch(
+                self._A_pad_gpu[self.num_dark:, :r_det, :],
+                L_det_gpu,
+                self._d_pad_gpu[self.num_dark:, :r_det],
+                self._w_pad_gpu[self.num_dark:, :r_det],
+                self._valid_mask_gpu[self.num_dark:, :r_det],
+                labels=("sn",) + ("sky",) * self.fit_sky,
+                start_id=self.num_dark,
+            )
+
+    def _active_refraction(self):
+        """Return (is_plain, refraction_obj) describing whether _transient_columns is unpatched, Refraction, or custom."""
+        owner = getattr(self._transient_columns, "__self__", None)
+        if owner is self:
+            return True, None
+        if owner is not None and hasattr(owner, "vectors") and hasattr(owner, "displacement"):
+            return False, owner
+        return False, None
+
+    def _render_det_transient_gpu(self, offset, step, ref=None):
+        """Render unit-flux transient stamps and sky-offset derivatives for all detection images on GPU."""
+        cp = self._cupy
+        n_det = self.num_detect_images
+        xs_5 = np.empty((n_det, 5), dtype=np.float64)
+        ys_5 = np.empty((n_det, 5), dtype=np.float64)
+        stencil_e = step * np.array([0.0, 1.0, -1.0, 0.0, 0.0])
+        stencil_n = step * np.array([0.0, 0.0, 0.0, 1.0, -1.0])
+        amplitude = offset[2] if (ref is not None and len(offset) == 3) else (ref.amplitude if ref is not None else 0.0)
+        for j in range(n_det):
+            i = self.num_dark + j
+            if ref is not None:
+                de, dn = ref.displacement(i, amplitude - ref.validation)
+                e0, n0 = offset[0] + de, offset[1] + dn
+            else:
+                e0, n0 = offset[0], offset[1]
+            ra_5, dec_5 = self.moved_position((e0 + stencil_e, n0 + stencil_n))
+            xs_5[j], ys_5[j] = self.wcs_list[i].world_to_pixel(ra_5, dec_5)
+        transients_gpu, derivatives_gpu = self._psf_gpu.render_transient_batch_gpu(
+            self.images[self.num_dark:],
+            self._det_x0,
+            self._det_y0,
+            xs_5,
+            ys_5,
+            int(self.kwarg_dict["size"]),
+            step=step,
+            transient_stamp_mode=self._transient_stamp_mode,
+        )
+        if ref is not None and len(offset) == 3:
+            vecs_gpu = cp.asarray(ref.vectors[self.num_dark:], dtype=cp.float64)
+            deriv_3 = cp.einsum("npj,nj->np", derivatives_gpu, vecs_gpu)[:, :, None]
+            derivatives_gpu = cp.concatenate([derivatives_gpu, deriv_3], axis=2)
+        return transients_gpu, derivatives_gpu
+
+    def _get_det_transient_batch_gpu(self, offset, step):
+        """Cached GPU transient stamps (N_det, npix) and derivatives (N_det, npix, m) for all detection images."""
+        is_plain, ref = self._active_refraction()
+        if is_plain:
+            key = ("plain", tuple(float(v) for v in offset), float(step))
+        elif ref is not None:
+            amplitude = offset[2] if len(offset) == 3 else ref.amplitude
+            key = ("refraction", tuple(float(v) for v in offset), float(step), float(amplitude), float(ref.validation))
+        else:
+            key = None
+
+        if key is not None and self._gpu_last_det is not None and self._gpu_last_det[0] == key:
+            return self._gpu_last_det[1], self._gpu_last_det[2]
+
+        if is_plain or ref is not None:
+            transients_gpu, derivatives_gpu = self._render_det_transient_gpu(offset, step, ref=ref)
+            self._gpu_last_det = (key, transients_gpu, derivatives_gpu)
+            return transients_gpu, derivatives_gpu
+
+        # Unknown custom monkey-patch on _transient_columns: evaluate per image and stack onto GPU.
+        cp = self._cupy
+        cols = [self._transient_columns(i, offset, step) for i in range(self.num_dark, len(self.images))]
+        transients_gpu = cp.asarray(np.stack([np.asarray(c[0], dtype=np.float64) for c in cols], axis=0))
+        derivatives_gpu = cp.asarray(np.stack([np.asarray(c[1], dtype=np.float64) for c in cols], axis=0))
+        return transients_gpu, derivatives_gpu
+
+    def _pack_det_gpu(self, arr_gpu, r_pad=None):
+        """Pack (N_det, npix, ...) detection tensor into (N_det, r_pad, ...) matching A_pad_gpu."""
+        cp = self._cupy
+        if not self.reweightable:
+            packed = arr_gpu
+        elif self._r_det_max == 0:
+            packed = cp.zeros((arr_gpu.shape[0], 0, *arr_gpu.shape[2:]), dtype=arr_gpu.dtype)
+        else:
+            valid = self._valid_mask_gpu[self.num_dark:, :self._r_det_max]
+            if arr_gpu.ndim == 2:
+                out = cp.take_along_axis(arr_gpu, self._det_gather_idx_gpu, axis=1)
+                packed = cp.where(valid, out, 0.0)
+            else:
+                out = cp.take_along_axis(arr_gpu, self._det_gather_idx_gpu[:, :, None], axis=1)
+                packed = cp.where(valid[:, :, None], out, 0.0)
+        if r_pad is None or packed.shape[1] == r_pad:
+            return packed
+        pad_width = [(0, 0), (0, r_pad - packed.shape[1])] + [(0, 0)] * (packed.ndim - 2)
+        return cp.pad(packed, pad_width, mode="constant", constant_values=0.0)
+
+    def _release_gpu(self):
+        """Explicitly release GPU tensors and return blocks to CuPy's memory pool."""
+        cp = self._cupy
+        for attr in ("_A_pad_gpu", "_d_pad_gpu", "_w_pad_gpu", "_valid_mask_gpu", "_L_anchor_gpu",
+                     "_det_gather_idx_gpu", "_fixed_det_transients_gpu", "_adopted_det_transients_gpu",
+                     "_gpu_last_det", "accumulator"):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+        if cp is not None:
+            cp.get_default_memory_pool().free_all_blocks()
 
     def _rows_to_keep(self, i):
         shape = self.images[i].image_shape
@@ -270,6 +504,8 @@ class BlockFit:
         key = (tuple(offset), step)
         if i in self._last_columns and self._last_columns[i][0] == key:
             return self._last_columns[i][1]
+        if self._transients is None:
+            self._transients = [self._transient_psf(j) for j in range(self.num_dark, len(self.images))]
         east = offset[0] + step * np.array([0, 1, -1, 0, 0])
         north = offset[1] + step * np.array([0, 0, 0, 1, -1])
         xs, ys = self.wcs_list[i].world_to_pixel(*self.moved_position((east, north)))
@@ -295,6 +531,32 @@ class BlockFit:
         if not self.movable:
             raise ValueError("This fit was not set up with movable=True")
         accumulator = self.accumulator.copy()
+        if self._gpu:
+            if self.num_detect_images > 0:
+                cp = self._cupy
+                transients_gpu, derivatives_gpu = self._get_det_transient_batch_gpu(offset, step)
+                trans_pad = self._pack_det_gpu(transients_gpu)
+                K_det_gpu = self._pack_det_gpu(derivatives_gpu)
+                r_det = self._r_det_max
+                if self.fit_sky:
+                    ones = cp.ones((self.num_detect_images, r_det, 1), dtype=cp.float64)
+                    L_det_gpu = cp.concatenate([trans_pad[:, :, None], ones], axis=2)
+                else:
+                    L_det_gpu = trans_pad[:, :, None]
+                accumulator.add_batch(
+                    self._A_pad_gpu[self.num_dark:, :r_det, :],
+                    L_det_gpu,
+                    self._d_pad_gpu[self.num_dark:, :r_det],
+                    self._w_pad_gpu[self.num_dark:, :r_det],
+                    self._valid_mask_gpu[self.num_dark:, :r_det],
+                    labels=("sn",) + ("sky",) * self.fit_sky,
+                    start_id=self.num_dark,
+                    shape_derivative_gpu=K_det_gpu,
+                    flux_widths=flux_widths,
+                )
+            solution = accumulator.solve(rcond=self.rcond)
+            solution.offset, solution.step, solution.rate = tuple(offset), step, None
+            return solution
         for i in range(self.num_dark, len(self.images)):
             transient, derivative = self._transient_columns(i, offset, step)
             A, L, names = self._design(i, self.cache[i][0], transient)
@@ -325,7 +587,25 @@ class BlockFit:
                 raise ValueError(f"Image {i}: weight on pixels whose grid arrays were not kept, because they and "
                                  "their neighbours had no weight when the fit was set up")
         self.weights = weights
-        self.accumulator = SceneAccumulator(self.grid_size, regulariser=self.regulariser)
+        if self._gpu:
+            self._w_pad_gpu = self._solver_gpu.pack_padded_rows_gpu(weights, self.rows, self._row_counts,
+                                                                    dtype=np.float64, r_max=self._r_max)
+            self.accumulator = self._solver_gpu.GpuSceneAccumulator(self.grid_size, regulariser=self.regulariser)
+            if self.num_dark > 0:
+                self.accumulator.add_batch(
+                    self._A_pad_gpu[:self.num_dark],
+                    self._L_anchor_gpu,
+                    self._d_pad_gpu[:self.num_dark],
+                    self._w_pad_gpu[:self.num_dark],
+                    self._valid_mask_gpu[:self.num_dark],
+                    labels=("sky",) * self.fit_sky,
+                    start_id=0,
+                )
+            return
+        if self._gpu_solver_only:
+            self.accumulator = self._solver_gpu.GpuSceneAccumulator(self.grid_size, regulariser=self.regulariser)
+        else:
+            self.accumulator = SceneAccumulator(self.grid_size, regulariser=self.regulariser)
         for i in range(self.num_dark):
             A, L = self.cache[i]
             self._add_image(self.accumulator, i, A, L, ("sky",) * self.fit_sky)
@@ -340,6 +620,52 @@ class BlockFit:
         An image without any weight has no fitted sky and flux. They are then the best ones for the solution's scene and
         the weights given to the constructor, so that the image can still be compared with the model.
         """
+        if self._gpu:
+            cache_key = (tuple(solution.offset), solution.step)
+            cached = getattr(solution, "_gpu_static_cache", None)
+            if cached is None or cached[0] != cache_key:
+                full_npix = len(self.data[0])
+                if self.grid_size:
+                    static_all = self._solver_gpu.batch_times_grid_gpu(
+                        self._A_pad_gpu, self.rows, self._row_counts, full_npix, solution.grid
+                    )
+                else:
+                    static_all = np.zeros((len(self.images), full_npix), dtype=np.float64)
+                rate_all = None
+                if self.grid_size and self.num_detect_images:
+                    if solution.rate is None:
+                        solution.rate = solution.scene_rate()
+                    rate_all = self._solver_gpu.batch_times_grid_gpu(
+                        self._A_pad_gpu, self.rows, self._row_counts, full_npix, solution.rate
+                    )
+                det_trans_host = None
+                det_deriv_host = None
+                if self.num_detect_images > 0:
+                    trans_gpu, deriv_gpu = self._get_det_transient_batch_gpu(solution.offset, solution.step)
+                    det_trans_host = self._cupy.asnumpy(trans_gpu)
+                    det_deriv_host = self._cupy.asnumpy(deriv_gpu)
+                cached = (cache_key, static_all, rate_all, det_trans_host, det_deriv_host)
+                solution._gpu_static_cache = cached
+            _, static_all, rate_all, det_trans_host, det_deriv_host = cached
+            static = static_all[i]
+            columns, derivative = [np.ones(len(static))] * self.fit_sky, None
+            if i >= self.num_dark:
+                j = i - self.num_dark
+                transient_col, derivative = det_trans_host[j], det_deriv_host[j]
+                columns.insert(0, transient_col)
+            L = np.array(columns).reshape(-1, len(static)).T
+            theta = solution.theta[i]
+            if solution.npix_per_image[i] == 0 and L.shape[1] > 0:
+                root = np.sqrt(self.initial_weights[i])
+                data = np.where(root > 0, self.data[i], 0.0)
+                theta = np.linalg.lstsq(L * root[:, None], (data - static) * root, rcond=None)[0]
+            sky = theta[-1] if self.fit_sky else 0.0
+            m = derivative.shape[1] if derivative is not None else (rate_all.shape[2] if rate_all is not None else 2)
+            change = np.zeros((len(static), m)) if derivative is None else theta[0] * derivative
+            if rate_all is not None:
+                change = change + rate_all[i]
+            transient = np.zeros(len(static)) if derivative is None else theta[0] * L[:, 0]
+            return transient, np.hypot(*change.T), static, sky
         static = self._times_grid(i, solution.grid)
         columns, derivative = [np.ones(len(static))] * self.fit_sky, None
         if i >= self.num_dark:
@@ -363,6 +689,11 @@ class BlockFit:
     def adopt(self, solution):
         """Make a solution from `evaluate` the final one."""
         self.solution, self.offset = solution, solution.offset
+        if self._gpu:
+            if self.num_detect_images > 0:
+                transients_gpu, _ = self._get_det_transient_batch_gpu(solution.offset, solution.step)
+                self._adopted_det_transients_gpu = transients_gpu
+            return
         for i in range(self.num_dark, len(self.images)):
             transient, _ = self._transient_columns(i, solution.offset, solution.step)
             A, L, _ = self._design(i, self.cache[i][0], transient)
@@ -376,6 +707,61 @@ class BlockFit:
         """
         num_images, num_detect_images = len(self.images), self.num_detect_images
         data, weights, cache = self.data, self.weights, self.cache
+        if self._gpu:
+            try:
+                if self.solution is None:
+                    if self.movable:
+                        raise ValueError("adopt() a solution first")
+                    self.solution = self.accumulator.solve(rcond=self.rcond)
+                solution = self.solution
+                diagnostics = solution.diagnostics | {
+                    "flux_flag": solution.flux_flag,
+                    "sky_flag": solution.params["sky"].flag if self.fit_sky else None,
+                    "n_images_rebuilt": 0,
+                }
+                SNLogger.debug(f"Block solver diagnostics: {diagnostics}")
+                if np.any(solution.flux_flag):
+                    SNLogger.warning(f"{np.sum(solution.flux_flag != 0)} of {num_detect_images} fluxes are poorly or "
+                                     "not at all determined by the data. See flux_flag in solver_diagnostics and "
+                                     "campari.solver.")
+
+                trans_det_pad_gpu = None
+                if num_detect_images > 0:
+                    trans_det_full_gpu = (self._adopted_det_transients_gpu if self.movable
+                                          else self._fixed_det_transients_gpu)
+                    if trans_det_full_gpu is not None:
+                        trans_det_pad_gpu = self._pack_det_gpu(trans_det_full_gpu, r_pad=self._r_max)
+                model_images_1d, galaxy_only_1d = self._solver_gpu.batch_evaluate_models_gpu(
+                    self._A_pad_gpu, self.rows, self._row_counts, len(data[0]),
+                    self._d_pad_gpu, self._w_pad_gpu, self._valid_mask_gpu,
+                    trans_det_pad_gpu, self.fit_sky, self.num_dark, solution,
+                )
+            finally:
+                self._release_gpu()
+
+            images = np.concatenate(data)
+            wgt_matrix = np.sqrt(np.concatenate(weights))
+            wgt_matrix[np.isnan(images)] = 0
+            images[np.isnan(images)] = 0
+
+            sky = solution.params.get("sky")
+            sn_values = np.concatenate([np.zeros(num_images - num_detect_images), solution.flux])
+            return {
+                "flux": solution.flux if num_detect_images > 0 else None,
+                "sigma_flux": solution.flux_sigma if num_detect_images > 0 else None,
+                "flux_cov": solution.flux_cov if num_detect_images > 0 else None,
+                "images": images,
+                "wgt_matrix": wgt_matrix,
+                "model_images": np.asarray(model_images_1d, dtype=np.float64),
+                "galaxy_only_model_images": np.asarray(galaxy_only_1d, dtype=np.float64),
+                "best_fit_model_values": np.concatenate([solution.grid, sky.value if self.fit_sky else [], sn_values]),
+                "chi2_per_image": solution.chi2_per_image,
+                "npix_per_image": solution.npix_per_image,
+                "sky_fit": sky.value if self.fit_sky else None,
+                "sky_fit_err": sky.sigma if self.fit_sky else None,
+                "solver_diagnostics": diagnostics,
+            }
+
         if self.solution is None:
             if self.movable:
                 raise ValueError("adopt() a solution first")
@@ -407,6 +793,8 @@ class BlockFit:
         for i, bg_model, transient_model in _iterate_models(rebuild, self.images, self.wcs_list, self.kwarg_dict,
                                                             self.nprocs):
             store_models(i, *self._design(i, bg_model, transient_model)[:2])
+        if self._gpu_solver_only:
+            self._release_gpu()
 
         # As in the dense solver, NaN pixels are returned as 0 with zero weight, and wgt_matrix is the square root of
         # the weights.

@@ -92,6 +92,7 @@ from campari.decam.windows import in_intervals, parse_intervals, read_windows  #
 CONFIG_FILE = "fit_config.json"
 SUMMARY_FILE = "summary.csv"
 POSITION_MODES = ("none", "band", "joint")
+BACKENDS = ("cpu", "cupy", "auto")
 
 # Truth statuses of campari.decam.inject for epochs in which nothing was injected although the fake may be lit.
 NOT_INJECTED = ("no_donor", "no_zeropoint", "off_ccd")
@@ -161,7 +162,8 @@ class FakeTruth:
 def effective_config(config=None, overrides=None, fit_position="none", validation=None):
     """(settings that affect the fit, their digest). Plotting and file-system settings are left out."""
     with campari_config(config, overrides) as cfg:
-        settings = cfg.value("photometry.campari")
+        settings = dict(cfg.value("photometry.campari"))
+    settings.pop("backend", None)
     settings |= {"fit_position": fit_position, **(validation or {})}
     text = json.dumps(settings, sort_keys=True)
     return settings, hashlib.sha256(text.encode()).hexdigest()[:16]
@@ -388,10 +390,17 @@ def _fit_group(stampset, name, bands, window, out_dir, job, read_seconds=0.0):
         is_star = window["kind"] == "star"
         if is_star:
             overrides["photometry.campari.grid_options.type"] = "none"
-        fits = fit_bands(StampSet.concatenate(parts, attrs=stampset.attrs), ready, ra=ra, dec=dec,
-                         intervals=parse_intervals(window["intervals"]), config=job["config"], overrides=overrides,
-                         object_type="star" if is_star else "SN", fit_position=job["fit_position"] != "none",
-                         timer=timer, dcr=dcr)
+        sem = _worker_gpu_sem
+        if sem is not None:
+            sem.acquire()
+        try:
+            fits = fit_bands(StampSet.concatenate(parts, attrs=stampset.attrs), ready, ra=ra, dec=dec,
+                             intervals=parse_intervals(window["intervals"]), config=job["config"], overrides=overrides,
+                             object_type="star" if is_star else "SN", fit_position=job["fit_position"] != "none",
+                             timer=timer, dcr=dcr)
+        finally:
+            if sem is not None:
+                sem.release()
     # Bands in the order of the parameters of the joint fit, which leaves out those that failed.
     fitted = [band for band in ready if not isinstance(fits[band], Exception)]
 
@@ -436,6 +445,7 @@ def _fit_group(stampset, name, bands, window, out_dir, job, read_seconds=0.0):
         marker["seconds"] = round(total / share, 3)
         marker["stage_seconds"] = {stage: round(value / share, 3) for stage, value in timer.items()}
         marker["worker_peak_gb"] = round(peak_memory_gb(), 2)
+        marker["backend"] = job["backend"]
         _write_json(_outputs(out_dir, name, marker["band"])[2], marker)
     return done
 
@@ -444,7 +454,8 @@ def _failure(name, band, window, job, message, details=""):
     """Record a failed fit."""
     window = window or {"kind": "", "source": "", "mjd_start": None, "mjd_end": None, "intervals": ""}
     marker = {"name": name, "band": band, "status": "failed", **window, "config_digest": job["digest"],
-              "code_version": job["code_version"], "message": message, "traceback": details}
+              "code_version": job["code_version"], "backend": job.get("backend", "cpu"),
+              "message": message, "traceback": details}
     out_dir = pathlib.Path(job["out_dir"])
     for suffix in (".parquet", "_cov.npz"):
         (out_dir / f"{name}_{band}{suffix}").unlink(missing_ok=True)
@@ -508,7 +519,29 @@ def _run_target(name, window, job):
     return results
 
 
-_worker_job = None  # set before the workers are forked, so that it is not sent with every task
+_worker_job = None  # set before the workers are forked (or by spawn initializer), so it is not sent per task
+_worker_gpu_sem = None  # BoundedSemaphore capping concurrent active GPU fits in a worker pool
+
+
+def _init_pool_worker(job, gpu_sem):
+    global _worker_job, _worker_gpu_sem
+    _worker_job = job
+    _worker_gpu_sem = gpu_sem
+
+
+def _cuda_context_active():
+    """Return True if the current process already holds an initialized CUDA driver context."""
+    import ctypes
+    import sys
+    if "cupy" not in sys.modules:
+        return False
+    try:
+        libcuda = ctypes.CDLL("libcuda.so.1")
+        ctx = ctypes.c_void_p()
+        rc = libcuda.cuCtxGetCurrent(ctypes.byref(ctx))
+        return rc == 0 and bool(ctx.value)
+    except OSError:
+        return False
 
 
 def _run_in_worker(name, window):
@@ -521,12 +554,21 @@ def _run_pool(tasks, job, workers):
     A worker that is killed (e.g. out of memory) takes the whole pool down, so the targets left over are then run one
     at a time, each in a pool of its own, and only a target that kills its own worker is recorded as failed.
     """
-    global _worker_job
+    global _worker_job, _worker_gpu_sem
     _worker_job = job
-    context = multiprocessing.get_context("fork")
+    use_gpu = job.get("backend", "cpu") in ("cupy", "auto")
+    # CLI runs keep CUDA uninitialized before fork(); use 'spawn' if a caller already initialized CUDA in-process.
+    method = "spawn" if (use_gpu and _cuda_context_active()) else "fork"
+    context = multiprocessing.get_context(method)
+    max_conc = int(job.get("gpu_max_concurrent", 0))
+    if use_gpu and workers > 1 and max_conc > 0:
+        _worker_gpu_sem = context.BoundedSemaphore(max_conc)
+    else:
+        _worker_gpu_sem = None
+    init_kwargs = {"initializer": _init_pool_worker, "initargs": (job, _worker_gpu_sem)} if method == "spawn" else {}
     left = dict(tasks)
     try:
-        with ProcessPoolExecutor(workers, mp_context=context) as pool:
+        with ProcessPoolExecutor(workers, mp_context=context, **init_kwargs) as pool:
             futures = {pool.submit(_run_in_worker, name, window): name for name, window in tasks}
             _log(f"fit_batch: pool of {workers} workers is up")
             for future in as_completed(futures):
@@ -534,21 +576,27 @@ def _run_pool(tasks, job, workers):
                 del left[futures[future]]
                 yield result
     except BrokenProcessPool:
+        # Fallback runs one target at a time; drop the semaphore so a killed worker holding a permit cannot deadlock.
+        _worker_gpu_sem = None
+        fb_init = {"initializer": _init_pool_worker, "initargs": (job, None)} if method == "spawn" else {}
         for name, window in left.items():
             try:
-                with ProcessPoolExecutor(1, mp_context=context) as pool:
+                with ProcessPoolExecutor(1, mp_context=context, **fb_init) as pool:
                     result = pool.submit(_run_in_worker, name, window).result()
             except BrokenProcessPool:
                 result = [("failed", _failure(name, band, window, job, "the worker process died"))
                           for band in job["bands"]]
             yield result
+    finally:
+        _worker_gpu_sem = None
 
 
 def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, overrides=None, workers=1,
               overwrite=False, min_epochs=10, min_anchor_epochs=5, min_star_epochs=1, write_summary=True,
               progress=None, fake_truth=None, fit_position="none", reject=None, error_model=None,
               validate_position_error_px=0.0, validate_position_seed=0, dcr="none", dcr_colours=None,
-              validate_dcr_px=0.0, positions=None, validate_position_shift_px=(0.0, 0.0)):
+              validate_dcr_px=0.0, positions=None, validate_position_shift_px=(0.0, 0.0),
+              backend="cpu", gpu_max_concurrent=4):
     """Fit all bands of many targets. See the module docstring for the files written.
 
     Parameters
@@ -603,7 +651,20 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
 
     if fit_position not in POSITION_MODES:
         raise ValueError(f"fit_position must be one of {POSITION_MODES}, not {fit_position!r}")
+    backend = str("cpu" if backend is None else backend).strip().lower()
+    if backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}, not {backend!r}")
+    gpu_max_concurrent = int(gpu_max_concurrent)
+    if gpu_max_concurrent < 0:
+        raise ValueError(f"gpu_max_concurrent must be 0 or positive, not {gpu_max_concurrent}")
+    if backend == "cupy":
+        # Check package presence only; never initialize CUDA before fork().
+        from campari.decam import psf_gpu
+        if not psf_gpu.has_cupy_package():
+            raise RuntimeError("backend='cupy' requested, but CuPy is not installed in this environment")
     overrides = dict(overrides or {})
+    if backend != "cpu":
+        overrides["photometry.campari.backend"] = backend
     if reject is not None:
         overrides["photometry.campari.decam.reject.enabled"] = bool(reject)
     if error_model is not None:
@@ -642,6 +703,7 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
            "pixel_scale": float(settings["pixel_scale"]), "positions": starts,
            "dcr": dcr, "dcr_colours": colours, "dcr_validation_px": float(validate_dcr_px),
            "position_bands": "".join(sorted(bands)) if fit_position == "joint" else "",
+           "backend": backend, "gpu_max_concurrent": gpu_max_concurrent,
            "truth": fake_truth if fake_truth is None or isinstance(fake_truth, FakeTruth) else FakeTruth(fake_truth)}
 
     preload(config)
@@ -723,6 +785,13 @@ def main(argv=None):
     parser.add_argument("--names-file", help="text file with one target name per line; default every bundle")
     parser.add_argument("--bands", default="griz")
     parser.add_argument("--config", help="campari yaml; default campari/decam/decam_config.yaml")
+    parser.add_argument("--backend", choices=BACKENDS,
+                        default=(os.environ.get("CAMPARI_BACKEND") or "cpu").strip().lower(),
+                        help="solver/PSF backend: cpu, cupy, or auto (default: $CAMPARI_BACKEND or cpu)")
+    parser.add_argument("--gpu-max-concurrent", type=int,
+                        default=int(os.environ.get("CAMPARI_GPU_MAX_CONCURRENT") or "4"),
+                        help="max concurrent workers actively holding GPU memory per process (0 = unlimited; "
+                             "default: $CAMPARI_GPU_MAX_CONCURRENT or 4)")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--overwrite", action="store_true", help="redo finished fits")
     parser.add_argument("--min-epochs", type=int, default=10, help="usable epochs per band, except for stars")
@@ -743,6 +812,7 @@ def main(argv=None):
                         validate_position_seed=args.validate_position_seed, dcr=args.dcr,
                         dcr_colours=args.dcr_colours, validate_dcr_px=args.validate_dcr, positions=args.positions,
                         validate_position_shift_px=args.validate_position_shift,
+                        backend=args.backend, gpu_max_concurrent=args.gpu_max_concurrent,
                         progress=lambda line: print(line, flush=True))
     if len(results) == 0:
         print("nothing to fit")
