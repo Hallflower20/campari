@@ -14,7 +14,7 @@
 # Tunables: sbatch --export=ALL,PILOT_FIT_SN=1,CAMPARI_SNAPSHOT_NAME=..,FIT_WORKERS=..,FIT_GPU_MAX_CONCURRENT=..,USE_CUDA_MPS=0|1
 module load cudatoolkit/12.4
 
-CAMPARI_SNAPSHOT_NAME=${CAMPARI_SNAPSHOT_NAME:-campari-8fc266dc}
+CAMPARI_SNAPSHOT_NAME=${CAMPARI_SNAPSHOT_NAME:-campari-81af7232}
 AREA=pilot
 _script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 if [ -z "${REPO:-}" ]; then
@@ -37,9 +37,10 @@ FIT_TASK=${NODE_INDEX:-${SLURM_ARRAY_TASK_ID:-0}}
 FIT_TASKS=${SLICE:+${SLICE#*/}}; FIT_TASKS=${FIT_TASKS:-${SLURM_ARRAY_TASK_COUNT:-1}}
 FIT_NGPUS=${FIT_NGPUS:-4}
 FIT_PROCS=${FIT_PROCS:-$FIT_NGPUS}
-# Pilot includes C3 deep targets (~3,300 epochs): 8 CPU workers per GPU with at most 4 active on GPU simultaneously.
-FIT_WORKERS=${FIT_WORKERS:-8}
-FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-4}
+# Pilot includes C3 deep targets (~3,400 epochs across griz): 6 CPU workers per GPU with at most 3 active on GPU
+# simultaneously fits comfortably within 40 GB A100 VRAM (<20 GB peak) while saturating FP64 Tensor Cores.
+FIT_WORKERS=${FIT_WORKERS:-6}
+FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-3}
 FIT_BACKEND=${FIT_BACKEND:-cupy}
 USE_CUDA_MPS=${USE_CUDA_MPS:-1}
 

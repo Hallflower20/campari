@@ -15,7 +15,7 @@
 # Tunables: sbatch --export=ALL,DES5YR_FIELD=X3,DES5YR_FIT_SN=1,DES5YR_SNAPSHOT=..,CAMPARI_SNAPSHOT_NAME=..,FIT_WORKERS=..,FIT_GPU_MAX_CONCURRENT=..,USE_CUDA_MPS=0|1
 module load cudatoolkit/12.4
 
-DES5YR_SNAPSHOT=${DES5YR_SNAPSHOT:-${CAMPARI_SNAPSHOT_NAME:-campari-8fc266dc}}
+DES5YR_SNAPSHOT=${DES5YR_SNAPSHOT:-${CAMPARI_SNAPSHOT_NAME:-campari-81af7232}}
 _script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 if [ -z "${REPO:-}" ]; then
     if [ -f "$_script_dir/../../decam_runs/run_staging.py" ]; then REPO=$(cd "$_script_dir/../.." && pwd -P)
@@ -35,9 +35,15 @@ PYTHON=("$E/bin/python" -s -P)
 if [ "${DES5YR_FIT_SN:-0}" != 1 ]; then FIT_NAME_REGEX=${FIT_NAME_REGEX:-'^(FAKE_|BLANK_|STAR_)'}; fi
 FIT_NGPUS=${FIT_NGPUS:-4}
 FIT_PROCS=${FIT_PROCS:-$FIT_NGPUS}
-# Shallow fields overlap I/O across 12 workers/GPU; deep field X3 (~3,300 epochs) uses 8 workers/GPU.
-if [ "$DEPTH" = deep ]; then FIT_WORKERS=${FIT_WORKERS:-8}; else FIT_WORKERS=${FIT_WORKERS:-12}; fi
-FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-4}
+# Shallow fields overlap I/O across 8 workers/GPU (4 active); deep field X3 (~3,400 epochs) uses 6 workers/GPU (3 active)
+# so 40 GB A100 nodes stay under 20 GB VRAM even when all active slots hold joint 4-band deep targets.
+if [ "$DEPTH" = deep ]; then
+    FIT_WORKERS=${FIT_WORKERS:-6}
+    FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-3}
+else
+    FIT_WORKERS=${FIT_WORKERS:-8}
+    FIT_GPU_MAX_CONCURRENT=${FIT_GPU_MAX_CONCURRENT:-4}
+fi
 FIT_BACKEND=${FIT_BACKEND:-cupy}
 USE_CUDA_MPS=${USE_CUDA_MPS:-1}
 
