@@ -4,7 +4,7 @@
 # The snapshot is <SNAPSHOTS>/campari-<sha8>/campari, read-only, created only if absent. It holds committed
 # files only; with --allow-dirty, uncommitted changes under campari/ are left out, not refused.
 set -euo pipefail
-REPO=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari
+REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd -P)}
 SNAPSHOTS=/global/cfs/cdirs/desicollab/users/xhall/envs/campari-decam/pkg_snapshots
 
 allow_dirty=0
