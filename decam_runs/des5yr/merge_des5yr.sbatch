@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=smp-merge-des5yr
-#SBATCH --account=dessn
+#SBATCH --account=desi
 #SBATCH --constraint=cpu
 #SBATCH --qos=regular
 #SBATCH --nodes=1

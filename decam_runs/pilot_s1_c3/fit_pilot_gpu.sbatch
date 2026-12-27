@@ -20,7 +20,7 @@ AREA=pilot
 _script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 if [ -z "${REPO:-}" ]; then
     if [ -f "$_script_dir/../../decam_runs/run_staging.py" ]; then REPO=$(cd "$_script_dir/../.." && pwd -P)
-    else REPO=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari-gpu; fi
+    else REPO=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari; fi
 fi
 source "$REPO/decam_runs/pilot_s1_c3/post_env.sh"
 
