@@ -28,7 +28,7 @@ RIN_SLICES=${RIN_SLICES:-$nodes} RIN_FIRST=${RIN_FIRST:-0}
 [[ $RIN_SLICES =~ ^[0-9]+$ ]] && [[ $RIN_FIRST =~ ^[0-9]+$ ]] && [ $((RIN_FIRST + nodes)) -le "$RIN_SLICES" ] ||
     { echo "RIN_FIRST + nodes must not exceed RIN_SLICES" >&2; exit 2; }
 export RIN_SCRIPT=$script RIN_NODES=$nodes RIN_BASE=$base RIN_SLICES RIN_FIRST
-salloc --account=dessn --constraint=cpu --qos=interactive --nodes="$nodes" --time="$minutes" --job-name="$name-int" \
+salloc --account="${RIN_ACCOUNT:-desi}" --constraint=cpu --qos=interactive --nodes="$nodes" --time="$minutes" --job-name="$name-int" \
     bash -c '
         # Each copy is pinned to a named node. (--relative did not place steps on distinct nodes: in the first
         # pilot run one node stayed idle while the step meant for it waited for a busy one.)

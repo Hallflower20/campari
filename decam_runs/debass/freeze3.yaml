@@ -1,0 +1,89 @@
+# Frozen configuration for DEBASS freeze-3:
+# Exact same freeze-3 pipeline as DES-SN5YR (decam_runs/pilot_s1_c3/freeze3.yaml: position_2.yaml with max_offset_px 3.5,
+# gate_after_fit true, light_curve_days 20.0, min_total_snr 12.0, max_iterations 40; error_model_2.yaml with
+# inverse-variance scene weights, shared anchor covariance, g-band host_scale 0.005, and slow registration drift; plus
+# residual outlier rejection), keeping DEBASS's 45x45 px cutout/grid extent for large low-z host galaxies (median half-light
+# radius 26 px; cutoff 13 px matches recipe.yaml r_fit).
+#
+# Paired fit_batch CLI flags (fit_debass.sbatch / fit_debass_gpu.sbatch):
+#   --reject --fit-position joint --error-model --min-epochs 5 --min-anchor-epochs 2
+photometry:
+  campari:
+    pixel_scale: 0.263
+    cutout_size: 45
+    initial_flux_guess: 0
+    fetch_SED: false
+    use_roman: false
+    weighting: true
+    make_initial_guess: true
+    method: lsqr
+    solver: block
+    solver_options:
+      rcond: null
+      smoothness: 0.0
+    pixel: false
+    subtract_background_method: fit
+    use_real_images: true
+    print_memory_usage: false
+    preplot_cutouts: false
+    postplot_cutouts: false
+    save_memory_file_name: "None"
+
+    psf:
+      galaxy_class: PSFExGridPSF
+      transient_class: PSFExGridPSF
+      galaxy_kwargs: []
+      transient_kwargs: []
+
+    grid_options:
+      type: regular
+      percentiles: []
+      spacing: 1.5
+      subsize: 45
+      turn_grid_off: false
+      gaussian_var: -1
+      cutoff: 13
+      error_floor: null
+
+    decam:
+      stamp_mode: null
+      ignored_dq_codes: [7]
+      position:
+        prior_sigma_px: 1.0
+        max_offset_px: 3.5
+        min_total_snr: 12.0
+        min_epochs: 3
+        max_sigma_px: 0.3
+        max_iterations: 40
+        gate_after_fit: true
+        light_curve_days: 20.0
+      reject:
+        enabled: true
+        model_error: 0.054
+        position_error_px: 0.3
+        seed_sigma: 5.0
+        grow_sigma: 3.0
+        max_chi2: 1.5
+        max_bad_fraction: 0.3
+        max_core_loss: 0.2
+        max_epoch_fraction: 0.3
+        max_touched_fraction: 0.5
+      error_model:
+        enabled: true
+        registration_px: {g: 0.053, r: 0.025, i: 0.025, z: 0.025}
+        registration_spread: 0.39
+        host_scale: {g: 0.005, r: 0.003, i: 0.003, z: 0.003}
+        host_scale_days: 15
+        scene: true
+        scene_weights: inverse_variance
+        scene_shared: true
+        registration_drift_px: {g: 0.011, r: 0.010, i: 0.011, z: 0.011}
+        flux_floor_mmag: null
+        provenance: >-
+          Epochs outside the fit windows of 246 fake object-bands (host 19 to 25 mag/arcsec^2) of the smoke_fakes run,
+          2026-12-23, plus pilot freeze-3 anchor-epoch error_model_2 validation (inverse-variance scene weights, shared
+          anchor covariance, g host_scale 0.005, registration_drift_px).
+
+  campari_io:
+    debug_dir: "."
+    output_dir: "."

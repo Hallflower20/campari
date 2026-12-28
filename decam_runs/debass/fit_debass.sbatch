@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=smp-fit-debass
-#SBATCH --account=dessn
+#SBATCH --account=desi
 #SBATCH --constraint=cpu
 #SBATCH --qos=regular
 #SBATCH --nodes=1
@@ -17,9 +17,9 @@ if [ -z "${REPO:-}" ]; then
     else REPO=/global/cfs/cdirs/desicollab/users/xhall/GitHub/campari; fi
 fi
 source "$REPO/decam_runs/debass/run_env.sh" || exit 2
-if [ "${DEBASS_FIT_ALL:-0}" != 1 ]; then FIT_NAME_REGEX=${FIT_NAME_REGEX:-'^(FAKE_|BLANK_|STAR_)'}; fi
-# See fit_config.yaml for the reasons. Rejection is switched on there.
-FIT_EXTRA_ARGS=${FIT_EXTRA_ARGS:---fit-position joint --min-epochs 5 --min-anchor-epochs 2}
+if [ "${DEBASS_FIT_SN:-${DEBASS_FIT_ALL:-0}}" != 1 ]; then FIT_NAME_REGEX=${FIT_NAME_REGEX:-'^(FAKE_|BLANK_|STAR_)'}; fi
+# See freeze3.yaml for the settings (rejection, joint position_2, error_model_2).
+FIT_EXTRA_ARGS=${FIT_EXTRA_ARGS:---reject --fit-position joint --error-model --min-epochs 5 --min-anchor-epochs 2}
 FIT_PROCS=${FIT_PROCS:-8} FIT_WORKERS=${FIT_WORKERS:-14}
 slice=${SLICE:-0/1}
 FIT_TASK=${slice%/*} FIT_TASKS=${slice#*/}

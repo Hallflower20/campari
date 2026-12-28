@@ -3,27 +3,29 @@
 #
 # Snapshot of the campari package (decam_runs/make_snapshot.sh). It must know every key of recipe.yaml, and all steps of
 # one run must use snapshots that give the same recipe id.
-CAMPARI_SNAPSHOT_NAME=${DEBASS_SNAPSHOT:-campari-4c998c44}
+CAMPARI_SNAPSHOT_NAME=${DEBASS_SNAPSHOT:-campari-81af7232}
 DEBASS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 REPO=${REPO:-$(cd "$DEBASS/../.." && pwd -P)}
 PILOT_SCRIPTS=$REPO/decam_runs/pilot_s1_c3
 source "$PILOT_SCRIPTS/stage_env.sh"
 unset PILOT EXPECTED_RECIPE OUT_DIR LOG_DIR            # the pilot's own; nothing below may fall back on them
-# Keep DEBASS pinned to the decam_cosmology snapshot that produced RECIPE_ID (SMPSTAGE1_ac9fdaf83d3c).
-PACKAGE_SNAPSHOT=$E/pkg_snapshots/${DEBASS_DECAM_COSMOLOGY_SNAPSHOT:-decam_cosmology-1ba6e3768d18}
+# Pin DEBASS to the exact same BFC2 decam_cosmology snapshot as DES-SN5YR freeze-3 (RECIPE_ID SMPSTAGE1_721a7384aa8f).
+PACKAGE_SNAPSHOT=$E/pkg_snapshots/${DEBASS_DECAM_COSMOLOGY_SNAPSHOT:-decam_cosmology-3b92d2d91a69}
 export PYTHONPATH=$CAMPARI_SNAPSHOT:$PACKAGE_SNAPSHOT
 PYTHON=("$E/bin/python" -s -P)
 
 RUN=${DEBASS_RUN:-/pscratch/sd/x/xhall/DESIRT/COSMOLOGY/smp/debass}
 AREA=debass BASE=$RUN
-SHARDS=$RUN/shards INDEX=$RUN/index.npz BUNDLES=$RUN/bundles FITS=$RUN/fits LOGS=$RUN/logs
+SHARDS=$RUN/shards INDEX=$RUN/index.npz BUNDLES=$RUN/bundles LOGS=$RUN/logs
+FITS=${DEBASS_FITS:-$RUN/${FITS_NAME:-fits_freeze3}}
+GATES=${DEBASS_GATES:-$RUN/${GATES_NAME:-gates_freeze3}}
 TRUTH=$RUN/faketruth.parquet
 TARGETS=$DEBASS/targets_all.csv
 TARGET_LISTS=("$TARGETS")
-WINDOW_TABLES=("$DEBASS/windows_real.csv" "$DEBASS/fakes/windows_fake.csv")
+WINDOW_TABLES=("${DEBASS_WINDOWS_REAL:-$DEBASS/windows_real_freeze3.csv}" "$DEBASS/fakes/windows_fake.csv")
 FAKE_PLAN=$DEBASS/fakes
 RECIPE=$DEBASS/recipe.yaml
-FIT_CONFIG=$DEBASS/fit_config.yaml
+FIT_CONFIG=${FIT_CONFIG:-$DEBASS/freeze3.yaml}
 
 # The exposure list is kept compressed in the repository. The driver needs plain CSV: a node-local copy.
 unpack_exposures() {

@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=smp-gates-debass
-#SBATCH --account=dessn
+#SBATCH --account=desi
 #SBATCH --constraint=cpu
 #SBATCH --qos=regular
 #SBATCH --nodes=1
@@ -18,4 +18,4 @@ source "$REPO/decam_runs/debass/run_env.sh" || exit 2
 start_report || exit 2
 cd /tmp
 "${PYTHON[@]}" -m campari.decam.gates --fits "$FITS" --targets "$TARGETS" --stars "$DEBASS/targets_star.csv" \
-    --fake-truth "$SHARDS/fakes" --zpstars "$SHARDS/zpstars" --shards "$SHARDS" --out-dir "$RUN/gates"
+    --fake-truth "$SHARDS/fakes" --zpstars "$SHARDS/zpstars" --shards "$SHARDS" --out-dir "$GATES"
