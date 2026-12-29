@@ -325,7 +325,8 @@ FIT_KEYS = ["MJD", "EXPNUM", "CCDNUM", "DETPOS", "IN_WINDOW", "FLUX_FLAG"]
 
 def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", keys_only=False,
                  allow_mixed_config=False, windows=None, include_flagged=False, total_covariance=False,
-                 source_terms=False, exclude_moving_stars=False, psf_chromatic=False):
+                 source_terms=False, exclude_moving_stars=False, psf_chromatic=False,
+                 include_dark_epochs=False):
     """Read ``campari.decam.fit_batch`` outputs into the tables the scorer takes.
 
     Parameters
@@ -409,6 +410,9 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
             available = set(pq.read_schema(table_path).names)
             columns = FIT_KEYS + (["USED"] if "USED" in available else [])
             columns += [] if keys_only else ["FLUXCAL", "FLUXCALERR"]
+            use_dark = bool(include_dark_epochs and (not keys_only) and {"DARK_FLUX", "DARK_FLUXERR"} <= available)
+            if use_dark:
+                columns += ["DARK_FLUX", "DARK_FLUXERR"]
             columns += ["FLUXERR_SRC"] if source_terms else []
             if psf_chromatic and not keys_only:
                 missing_chrom = {"AIRMASS", "FWHM"} - available
@@ -417,9 +421,18 @@ def collect_fits(fits_dirs, names=None, kinds=None, targets=None, bands="griz", 
                 columns += ["AIRMASS", "FWHM"]
             assert_blind_columns(columns)
             frame = pq.read_table(table_path, columns=columns).to_pandas()
+            if use_dark:
+                out_w = ~frame["IN_WINDOW"].to_numpy(bool)
+                ok_d = out_w & np.isfinite(frame["DARK_FLUX"].to_numpy(float)) & (frame["DARK_FLUXERR"].to_numpy(float) > 0)
+                if ok_d.any():
+                    frame.loc[ok_d, "FLUXCAL"] = frame.loc[ok_d, "DARK_FLUX"]
+                    frame.loc[ok_d, "FLUXCALERR"] = frame.loc[ok_d, "DARK_FLUXERR"]
+                eff_in_win = frame["IN_WINDOW"].to_numpy(bool) | ok_d
+            else:
+                eff_in_win = frame["IN_WINDOW"].to_numpy(bool)
             if source_terms:
                 frame["SRC_PER_FLUX"] = _source_per_flux(frame)
-            conditions = [~frame["IN_WINDOW"].to_numpy(bool)]
+            conditions = [~eff_in_win]
             conditions.append(~frame["USED"].to_numpy(bool) if "USED" in frame else np.zeros(len(frame), bool))
             conditions.append(frame["FLUX_FLAG"].to_numpy(float) > 0)
             if not keys_only:

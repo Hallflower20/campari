@@ -259,6 +259,17 @@ def add_model_errors(table, flux_cov, model, position_cov=None):
         shift = registration_scatter(dark[anchors], known_part[anchors], gradient[anchors], model.registration(band),
                                      model.registration_spread)
         registration = shift * gradient
+    if "AST_POOR_PX" in table.columns:
+        ast_px = np.nan_to_num(table["AST_POOR_PX"].to_numpy(float), nan=0.0)
+        ast_loss = np.nan_to_num(table["AST_POOR_LOSS"].to_numpy(float), nan=0.0)
+        poor = ast_px > 0
+        if poor.any():
+            f_abs = np.nan_to_num(np.abs(table["FLUXCAL"].to_numpy(float)), nan=0.0)
+            registration = np.where(
+                poor,
+                np.sqrt(registration ** 2 + (ast_px * gradient) ** 2 + (ast_loss * f_abs) ** 2),
+                registration,
+            )
 
     # R: how much noisier than their sky the epochs are that determine the scene.
     drift = model._band("registration_drift_px", band) * gradient if model.registration_drift_px else None
@@ -304,7 +315,13 @@ def add_model_errors(table, flux_cov, model, position_cov=None):
             table["MJD"].to_numpy(float)[anchors], table["NIGHT"].to_numpy()[anchors])
     raw = table["FLUXCALERR"].to_numpy(float)
     total = np.sqrt(raw ** 2 + sum(value ** 2 for value in terms.values()))
-    table = table.assign(**terms, REG_PX=shift, FLUXCALERR_RAW=raw, FLUXCALERR=total, FLUXERR_OURS_BASESUB=total)
+    extra_cols = {}
+    if "AST_POOR_PX" in table.columns:
+        dark_err = np.where(~free & used, np.sqrt(sky ** 2 + photon ** 2 + registration ** 2 + scale ** 2 + drift2),
+                            np.nan)
+        extra_cols["DARK_FLUXERR"] = dark_err
+    table = table.assign(**terms, **extra_cols, REG_PX=shift, FLUXCALERR_RAW=raw, FLUXCALERR=total,
+                         FLUXERR_OURS_BASESUB=total)
 
     # The rest of what the table holds beyond the fit covariance is independent between epochs.
     signed = np.nan_to_num(model.scale(band) * table["HOST_FLUX"].to_numpy(float)[free])

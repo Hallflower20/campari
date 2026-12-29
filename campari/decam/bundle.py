@@ -348,7 +348,8 @@ def index_shards(shard_paths):
     return ShardIndex(shards, attrs, np.concatenate(shard_id), np.concatenate(row), np.concatenate(name))
 
 
-def merge_shards(shards, out_dir, targets, target_kind="sn", names=None, overwrite=True):
+def merge_shards(shards, out_dir, targets, target_kind="sn", names=None, overwrite=True,
+                 allow_mixed_recipes=False, deduplicate=False):
     """Build one object bundle per target from exposure shards.
 
     Parameters
@@ -372,9 +373,14 @@ def merge_shards(shards, out_dir, targets, target_kind="sn", names=None, overwri
     it means two shards of the same exposure were given.
     """
     index = shards if isinstance(shards, ShardIndex) else index_shards(shards)
-    if len(index.recipes) > 1:
+    if len(index.recipes) > 1 and not allow_mixed_recipes:
         raise ValueError(f"Shards were staged with different recipes: {index.recipes}")
-    recipe = index.recipes[0] if index.recipes else ""
+    if len(index.recipes) > 1:
+        for critical in ("stamp_mode", "r_fit", "ignored_dq_codes"):
+            vals = {str(a.get(critical, "")) for a in index.attrs if critical in a}
+            if len(vals) > 1:
+                raise ValueError(f"Cannot mix shards with different {critical}: {sorted(vals)}")
+    recipe = "+".join(index.recipes) if len(index.recipes) > 1 else (index.recipes[0] if index.recipes else "")
     shared = index.shared_attrs
     shard_set = index.digest
 
@@ -414,8 +420,19 @@ def merge_shards(shards, out_dir, targets, target_kind="sn", names=None, overwri
         merged = merged.select(order)
         keys = merged.epochs[["expnum", "ccdnum"]]
         if len(np.unique(keys)) != len(keys):
-            raise ValueError(f"Target {name} has duplicate (expnum, ccdnum) stamps; were shards of one "
-                             "exposure given twice?")
+            if not deduplicate:
+                raise ValueError(f"Target {name} has duplicate (expnum, ccdnum) stamps; were shards of one "
+                                 "exposure given twice?")
+            ep = merged.epochs
+            best = {}
+            for idx_row in range(len(ep)):
+                k_ec = (int(ep["expnum"][idx_row]), int(ep["ccdnum"][idx_row]))
+                st_i = int(ep["status"][idx_row])
+                rank = (bool(np.isfinite(ep["zp"][idx_row])), st_i == 0, -st_i.bit_count())
+                if k_ec not in best or rank > best[k_ec][0]:
+                    best[k_ec] = (rank, idx_row)
+            keep_idx = sorted(v[1] for v in best.values())
+            merged = merged.select(np.asarray(keep_idx, dtype=np.int64))
         ra, dec = targets[name]
         kind = target_kind.get(name, "sn") if isinstance(target_kind, dict) else target_kind
         merged.attrs = dict(shared)
@@ -450,8 +467,8 @@ def main(argv=None):
 
     parser = argparse.ArgumentParser(prog="python -m campari.decam.bundle", description=main.__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    p_index = sub.add_parser("index", help="index the shards of a directory")
-    p_index.add_argument("--shards", required=True, help="directory holding shard_<expnum>.h5")
+    p_index = sub.add_parser("index", help="index the shards of one or more directories")
+    p_index.add_argument("--shards", required=True, nargs="+", help="directory/directories holding shard_<expnum>.h5")
     p_index.add_argument("--out", required=True, help="index file to write (.npz)")
     p_merge = sub.add_parser("merge", help="build object bundles")
     p_merge.add_argument("--index", required=True, help="index file from the index command")
@@ -460,11 +477,17 @@ def main(argv=None):
     p_merge.add_argument("--slice", default="0/1", help="i/n: this process handles chunks i, i+n, ... of the targets")
     p_merge.add_argument("--chunk", type=int, default=25, help="targets read from the shards together")
     p_merge.add_argument("--overwrite", action="store_true", help="rebuild bundles that are already up to date")
+    p_merge.add_argument("--allow-mixed-recipes", action="store_true",
+                         help="allow merging shards from compatible recipes (identical stamp_mode, r_fit, DQ rule)")
+    p_merge.add_argument("--deduplicate", action="store_true",
+                         help="deduplicate repeated (expnum, ccdnum) stamps, keeping highest-quality stamp")
     args = parser.parse_args(argv)
 
     t0 = time.time()
     if args.command == "index":
-        paths = sorted(pathlib.Path(args.shards).glob("shard_*.h5"))
+        paths = []
+        for sdir in args.shards:
+            paths.extend(sorted(pathlib.Path(sdir).glob("shard_*.h5")))
         index = index_shards(paths)
         index.save(args.out)
         print(f"indexed {len(index.shards)} shards with stamps (of {len(paths)} files), {len(index)} stamps, "
@@ -491,7 +514,8 @@ def main(argv=None):
     done = 0
     for k, chunk in enumerate(mine):
         written = merge_shards(index, args.out_dir, positions, target_kind=kinds, names=chunk,
-                               overwrite=args.overwrite)
+                               overwrite=args.overwrite, allow_mixed_recipes=args.allow_mixed_recipes,
+                               deduplicate=args.deduplicate)
         done += len(written)
         print(f"chunk {k + 1}/{len(mine)}: {len(written)} bundles, total {done}, {time.time() - t0:.0f} s",
               flush=True)

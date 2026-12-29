@@ -86,7 +86,7 @@ from campari.decam.bundle import StampSet, read_stampset  # noqa: E402
 from campari.decam.dcr import MODES as DCR_MODES  # noqa: E402
 from campari.decam.dcr import DCRSettings  # noqa: E402
 from campari.decam.runner import (StageTimer, campari_config, drop_reasons, fit_bands, preload,  # noqa: E402
-                                  save_covariance, save_table)
+                                  save_covariance, save_table, stamp_drop_reasons)
 from campari.decam.windows import in_intervals, parse_intervals, read_windows  # noqa: E402
 
 CONFIG_FILE = "fit_config.json"
@@ -255,9 +255,11 @@ def _plan_fit(stampset, name, band, window, job):
         marker["n_not_injected"] = int(np.sum(~injected))
         stampset = stampset.select(injected)
     epochs = stampset.epochs
-    usable = drop_reasons(epochs) == ""
+    intervals = parse_intervals(window["intervals"])
+    usable = stamp_drop_reasons(stampset, intervals=intervals, decam_opt=job.get("decam_opt"),
+                                cutoff=job.get("cutoff", 13.0), is_star=is_star) == ""
     mjd = epochs["mjd"][usable]
-    n_window = int(np.sum(in_intervals(mjd, parse_intervals(window["intervals"]))))
+    n_window = int(np.sum(in_intervals(mjd, intervals)))
     marker |= {"n_epochs": len(mjd), "n_window": n_window, "n_anchor": len(mjd) - n_window,
                "n_dropped": int(np.sum(~usable))}
 
@@ -712,6 +714,8 @@ def fit_batch(bundles, windows, out_dir, names=None, bands="griz", config=None, 
            "position_error_px": float(validate_position_error_px), "position_error_seed": int(validate_position_seed),
            "position_shift_px": shift,
            "pixel_scale": float(settings["pixel_scale"]), "positions": starts,
+           "decam_opt": dict(settings.get("decam") or {}),
+           "cutoff": float((settings.get("grid_options") or {}).get("cutoff", 13.0)),
            "dcr": dcr, "dcr_colours": colours, "dcr_validation_px": float(validate_dcr_px),
            "position_bands": "".join(sorted(bands)) if fit_position == "joint" else "",
            "backend": backend, "gpu_max_concurrent": gpu_max_concurrent,

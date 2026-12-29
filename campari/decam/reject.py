@@ -89,6 +89,7 @@ class RejectSettings:
     registration_px: float = 0.0
     width_error: float = 0.0
     max_anchor_core_loss: float = 1.0
+    salvage_window: bool = False
 
     @classmethod
     def from_config(cls, options):
@@ -96,7 +97,8 @@ class RejectSettings:
         unknown = set(options) - {f.name for f in fields(cls)}
         if unknown:
             raise ValueError(f"Unknown photometry.campari.decam.reject settings: {sorted(unknown)}")
-        return cls(**{k: bool(v) if k == "enabled" else float(v) for k, v in options.items()})
+        bool_keys = ("enabled", "salvage_window")
+        return cls(**{k: bool(v) if k in bool_keys else float(v) for k, v in options.items()})
 
 
 @dataclass
@@ -115,6 +117,7 @@ class Rejection:
     n_bad: np.ndarray
     iterations: tuple
     last: dict = field(default_factory=dict)
+    masks: list = field(default_factory=list)
 
 
 class Rejector:
@@ -291,7 +294,9 @@ class Rejector:
         if epochs.sum() > self.settings.max_epoch_fraction * self.count \
                 or np.sum(self.flags != 0) > self.settings.max_touched_fraction * self.count:
             self.problem.set_weights(self.initial)
-            return Rejection("too_many", np.zeros(self.count, dtype=int), np.zeros(self.count, dtype=int), iterations)
+            return Rejection("too_many", np.zeros(self.count, dtype=int), np.zeros(self.count, dtype=int), iterations,
+                             masks=[np.zeros(len(m), dtype=bool) for m in self.masks])
         status = "rejected" if self.flags.any() else "clean"
         return Rejection(status, self.flags.copy(), n_bad, iterations,
-                         {i: self.last[i] for i in np.flatnonzero(epochs)})
+                         {i: self.last[i] for i in np.flatnonzero(epochs)},
+                         masks=[m.copy() for m in self.masks])

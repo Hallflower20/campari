@@ -1,0 +1,96 @@
+# Full-completeness configuration for DES-SN5YR (`smp-complete-1`):
+# Identical to smp-pilot-freeze-3 (`freeze3.yaml`: BFC2, position_2, error_model_2), plus:
+#   - `allowed_status: 13` (`STATUS_PARTIAL | STATUS_AST_POOR | STATUS_MASKED_CORE`) with `min_stamp_psf_coverage: 0.08`
+#     and `anchor_allowed_status: 9` (`PARTIAL | MASKED_CORE`, falling back to `13` only if `n_anchor == 0`), plus
+#     per-epoch `ASTRMS` registration error propagation into `FLUXERR_REG` on `STATUS_AST_POOR` exposures;
+#   - `reject.registration_px: 0.04, width_error: 0.025` (star-calibrated single-exposure registration and PSF-width
+#     tolerances) and `salvage_window: true` (flagged in-window epochs remain decoupled from the static galaxy scene and
+#     joint position solve, then receive a 2-parameter linear PSF+sky flux against the clean galaxy scene with
+#     chi2-inflated errors);
+#   - paired fit_batch CLI flags: `--reject --fit-position joint --error-model --min-epochs 2 --min-anchor-epochs 1`.
+photometry:
+  campari:
+    pixel_scale: 0.263
+    cutout_size: 33
+    initial_flux_guess: 0
+    fetch_SED: false
+    use_roman: false
+    weighting: true
+    make_initial_guess: true
+    method: lsqr
+    solver: block
+    solver_options:
+      rcond: null
+      smoothness: 0.0
+    pixel: false
+    subtract_background_method: fit
+    use_real_images: true
+    print_memory_usage: false
+    preplot_cutouts: false
+    postplot_cutouts: false
+    save_memory_file_name: "None"
+
+    psf:
+      galaxy_class: PSFExGridPSF
+      transient_class: PSFExGridPSF
+      galaxy_kwargs: []
+      transient_kwargs: []
+
+    grid_options:
+      type: regular
+      percentiles: []
+      spacing: 1.5
+      subsize: 33
+      turn_grid_off: false
+      gaussian_var: -1
+      cutoff: 13
+      error_floor: null
+
+    decam:
+      stamp_mode: null
+      ignored_dq_codes: [7]
+      allowed_status: 13
+      anchor_allowed_status: 9
+      min_stamp_psf_coverage: 0.08
+      position:
+        prior_sigma_px: 1.0
+        max_offset_px: 3.5
+        min_total_snr: 12.0
+        min_epochs: 3
+        max_sigma_px: 0.3
+        max_iterations: 40
+        gate_after_fit: true
+        light_curve_days: 20.0
+      reject:
+        enabled: true
+        model_error: 0.054
+        position_error_px: 0.3
+        seed_sigma: 5.0
+        grow_sigma: 3.0
+        max_chi2: 1.5
+        max_bad_fraction: 0.3
+        max_core_loss: 0.2
+        max_epoch_fraction: 0.3
+        max_touched_fraction: 0.5
+        registration_px: 0.04
+        width_error: 0.025
+        salvage_window: true
+      error_model:
+        enabled: true
+        registration_px: {g: 0.053, r: 0.025, i: 0.025, z: 0.025}
+        registration_spread: 0.39
+        host_scale: {g: 0.005, r: 0.003, i: 0.003, z: 0.003}
+        host_scale_days: 15
+        scene: true
+        scene_weights: inverse_variance
+        scene_shared: true
+        registration_drift_px: {g: 0.011, r: 0.010, i: 0.011, z: 0.011}
+        flux_floor_mmag: null
+        provenance: >-
+          Epochs outside the fit windows of 246 fake object-bands (host 19 to 25 mag/arcsec^2) of the smoke_fakes run,
+          2026-12-23. Fake fluxes were not used. riz 0.0252 +- 0.0010 px from 231 object-bands, g from 15 only,
+          host_scale 0.0031 +- 0.0004.
+
+  campari_io:
+    debug_dir: "."
+    output_dir: "."

@@ -48,7 +48,7 @@ EXIT_FAILED, EXIT_MISMATCH = 1, 3
 IDENTITY_LABELS = {"recipe": "recipe", "fake_plan": "fake plan", "targets_digest": "target list",
                    "detectors": "CCD selection"}
 # Recipe fields that are left out of the id while they have their default value.
-LATER_OPTIONS = ("ast_max_loss_mmag", "zp_few_stars", "zp_few_err_mag")
+LATER_OPTIONS = ("ast_max_loss_mmag", "zp_few_stars", "zp_few_err_mag", "grid_fit_radius_px")
 PRELOAD_RADIUS = 1.45    # degrees: the field of view, a CCD cone, and the rounding of the centre
 PRELOAD_MIN_CCDS = 8     # below this, reading catalogues CCD by CCD is cheaper
 STAGING_VERSION = 1      # raise when the staging algorithm changes: it enters the recipe id
@@ -127,6 +127,8 @@ class Recipe:
     #                                   see RegistrationError; replaces ast_rms_max_px
     zp_few_stars: int = 0             # zeropoints from fewer standards than this get zp_few_err_mag added to their
     zp_few_err_mag: float = 0.0       # error, in quadrature: the quoted error is too small for them
+    grid_fit_radius_px: float = 0.0   # > 0: check PSF grid coverage out to min(k * FWHM, grid_fit_radius_px)
+    #                                   instead of full k * FWHM (since pixels beyond r_fit have zero fit weight)
 
     def __post_init__(self):
         object.__setattr__(self, "excluded_detectors", tuple(self.excluded_detectors))
@@ -427,24 +429,35 @@ def register(header, detections, gaia, mask, mask_header, config):
     from astropy.wcs import NoConvergence
     from decam_cosmology.calibration.astrometry import register_ccd_catalog
 
+    gaia_ra, gaia_dec = gaia["ra"].to_numpy(), gaia["dec"].to_numpy()
+    attempts = [(config.astreg_coarse_px, config.astreg_wide_arcsec)]
+    if len(gaia) >= 12 and (float(config.astreg_wide_arcsec) < 360.0 or float(config.astreg_coarse_px) < 12.0):
+        attempts.append((max(float(config.astreg_coarse_px), 12.0), max(float(config.astreg_wide_arcsec), 360.0)))
+
+    last_exc = None
+    sol = {"ok": False}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        try:
-            sol = register_ccd_catalog(
-                header, detections, gaia["ra"].to_numpy(), gaia["dec"].to_numpy(), mask=mask,
-                mask_header=mask_header, sparse_floor=config.astreg_min_stars, coarse_px=config.astreg_coarse_px,
-                rescue_codes=config.dq_star_rescue, wide_arcsec=config.astreg_wide_arcsec,
-                elong_adapt=config.astreg_elong_adapt)
-        except ValueError as exc:
-            # After its wide search the package lets "too few stars" escape. Any other ValueError is a bug.
-            if not TOO_FEW_MATCHES.match(str(exc)):
-                raise
-            raise CCDRefused("astrometry_failed", str(exc)) from exc
-        except NoConvergence as exc:
-            raise CCDRefused("astrometry_failed", "the WCS of the CCD cannot be inverted at the Gaia stars") from exc
-    if not sol["ok"]:
-        raise CCDRefused("astrometry_failed", f"no registration to Gaia ({len(gaia)} stars in the cone)")
-    return sol
+        for idx, (coarse_px, wide_arcsec) in enumerate(attempts):
+            try:
+                sol = register_ccd_catalog(
+                    header, detections, gaia_ra, gaia_dec, mask=mask,
+                    mask_header=mask_header, sparse_floor=config.astreg_min_stars, coarse_px=coarse_px,
+                    rescue_codes=config.dq_star_rescue, wide_arcsec=wide_arcsec,
+                    elong_adapt=config.astreg_elong_adapt)
+            except ValueError as exc:
+                if not TOO_FEW_MATCHES.match(str(exc)):
+                    raise
+                if last_exc is None:
+                    last_exc = exc
+                sol = {"ok": False}
+            except NoConvergence as exc:
+                raise CCDRefused("astrometry_failed", "the WCS of the CCD cannot be inverted at the Gaia stars") from exc
+            if sol.get("ok"):
+                return sol
+    if last_exc is not None:
+        raise CCDRefused("astrometry_failed", str(last_exc)) from last_exc
+    raise CCDRefused("astrometry_failed", f"no registration to Gaia ({len(gaia)} stars in the cone)")
 
 
 @dataclasses.dataclass
@@ -583,7 +596,7 @@ def refuse_broad_psf(ldac, selection, fwhm, work, recipe):
 
 
 def check_grid(grid_size, model, recipe):
-    if not grid_fits(grid_size, model, recipe.psf_grid_size, recipe.stamp_mode):
+    if not grid_fits(grid_size, model, recipe.psf_grid_size, recipe.stamp_mode, recipe.grid_fit_radius_px):
         raise CCDRefused("psf_too_broad", f"PSF_FWHM {model.fwhm:.1f} px does not fit a "
                                           f"{recipe.psf_grid_size}-cell PSF grid")
 
@@ -646,16 +659,22 @@ def train_psf(skysub, ldac, vignette, table, refs, work, recipe, sfft_root):
                 raise
 
 
-def grid_fits(grid_size, model, size, mode):
+def grid_fits(grid_size, model, size, mode, fit_radius_px=0.0):
     """Whether pad_grid(..., size) leaves every stamp rendered from a model of `grid_size` cells unchanged.
 
     A truncated stamp only draws on grid cells within the truncation radius plus the Lanczos-3 half-width.
+    When `fit_radius_px > 0`, only pixels within `fit_radius_px` enter the fit (e.g. `r_fit + max_offset_px`), so
+    truncating outer PSF wings beyond `fit_radius_px` does not alter any fitted pixel in stars or supernovae.
     """
     from decam_cosmology.calibration.psf import LANCZOS_A, parse_stamp_mode
 
+    if grid_size <= size:
+        return True
     k = parse_stamp_mode(mode)
-    return grid_size <= size or (
-        k is not None and k * model.fwhm / model.sampling + LANCZOS_A <= size // 2)
+    if k is None:
+        return False
+    reach = min(k * model.fwhm, float(fit_radius_px)) if fit_radius_px and fit_radius_px > 0 else k * model.fwhm
+    return reach / model.sampling + LANCZOS_A <= size // 2
 
 
 def pad_grid(grid, size):
