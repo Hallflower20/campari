@@ -266,17 +266,32 @@ class Timer(dict):
 def link_exposure(image_path, dq_path, directory):
     """Give the raw files the plain c4d_*_ooi_* / _ood_* names, side by side, that the package expects.
 
-    The archive stores each file under its own MD5 prefix, which would keep the package from pairing image
-    and mask (and the brighter-fatter step would then run without the mask, silently).
+    The archive stores each file under its own MD5 prefix (or early NOIRLab `tu<number>.fits.fz` InstCal names),
+    which would keep the package from pairing image and mask (and the brighter-fatter step would then run without
+    the mask, silently).
     """
     image_path, dq_path = pathlib.Path(image_path), pathlib.Path(dq_path)
     for path in (image_path, dq_path):
         if not path.is_file():
             raise FileNotFoundError(path)
     m = re.search(r"(c4d_\d{6}_\d{6}_ooi_.+)\.fits(\.fz)?$", image_path.name)
-    if not m:
-        raise ValueError(f"not an InstCal image name: {image_path.name}")
-    stem = m.group(1)
+    if m:
+        stem = m.group(1)
+    else:
+        from astropy.io import fits
+
+        with fits.open(image_path) as hi, fits.open(dq_path) as hd:
+            h_i, h_d = hi[0].header, hd[0].header
+        if (str(h_i.get("PROCTYPE", "")).strip() != "InstCal"
+                or str(h_i.get("PRODTYPE", "")).strip() != "image"
+                or str(h_d.get("PROCTYPE", "")).strip() != "InstCal"
+                or int(h_i.get("EXPNUM", -1)) != int(h_d.get("EXPNUM", -2))):
+            raise ValueError(f"not an InstCal image name: {image_path.name}")
+        dt = str(h_i.get("DATE-OBS", "")).strip()
+        mt = re.match(r"\d\d(\d\d)-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)", dt)
+        ts = "".join(mt.groups()[:3]) + "_" + "".join(mt.groups()[3:6]) if mt else "000000_000000"
+        band = str(h_i.get("FILTER", "x")).strip().split()[0] or "x"
+        stem = f"c4d_{ts}_ooi_{band}_tu{int(h_i['EXPNUM'])}"
     directory = pathlib.Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     image = directory / f"{stem}.fits.fz"
